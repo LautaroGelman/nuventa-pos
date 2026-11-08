@@ -473,6 +473,27 @@ function runMigrations() {
   )`);
   db.run('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email)');
 
+  // Remembered users (login cards + PIN). secret_enc holds the cloud credential encrypted with
+  // safeStorage; pin_hash is a local PBKDF2 copy of the PIN, written after the first online
+  // quick login on this PC so the card also works offline.
+  db.run(`CREATE TABLE IF NOT EXISTS remembered_users (
+    credential_id   TEXT PRIMARY KEY,
+    employee_id     INTEGER NOT NULL,
+    email           TEXT NOT NULL,
+    employee_name   TEXT,
+    role            TEXT,
+    client_id       INTEGER,
+    client_name     TEXT,
+    sucursal_name   TEXT,
+    has_pin         INTEGER NOT NULL DEFAULT 0,
+    pin_required    INTEGER NOT NULL DEFAULT 0,
+    secret_enc      TEXT NOT NULL,
+    pin_hash        TEXT,
+    pin_salt        TEXT,
+    last_used_at    TEXT,
+    created_at      TEXT DEFAULT (datetime('now','localtime'))
+  )`);
+
   // Branch data status (tracks which branches have been synced)
   db.run(`CREATE TABLE IF NOT EXISTS branch_data_status (
     sucursal_id          INTEGER PRIMARY KEY,

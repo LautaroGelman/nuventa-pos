@@ -13,6 +13,7 @@ const { authService } = require('./auth-service');
 const { apiClient } = require('./api-client');
 const { decryptToken } = require('./token-crypto');
 const imageCache = require('./image-cache');
+const rememberedUsers = require('./remembered-users');
 
 // ── Login event emitter ──────────────────────────────────
 // index.js listens on this to: start sync + forward status to renderer
@@ -858,6 +859,58 @@ handlers['GET /api/auth/session-status'] = async (req, res) => {
 handlers['POST /api/auth/logout'] = async (req, res) => {
   return jsonResponse(res, 200, {});
 };
+
+// ─── REMEMBERED USERS (login cards + PIN) ────────────────
+// The renderer never sees the credential secret: remembered-users.js keeps it encrypted and
+// adds it to the cloud calls. Works for every role (cashiers included).
+
+handlers['GET /api/auth/remembered-logins/local'] = async (req, res) => {
+  return jsonResponse(res, 200, rememberedUsers.list());
+};
+
+handlers['POST /api/auth/remembered-logins/status'] = async (req, res) => {
+  return jsonResponse(res, 200, await rememberedUsers.refresh());
+};
+
+handlers['POST /api/auth/remembered-logins'] = async (req, res) => {
+  const rawToken = getConfigVal(getDb(), 'auth_token');
+  try {
+    const { status, data } = await rememberedUsers.remember(rawToken ? decryptToken(rawToken) : null);
+    return jsonResponse(res, status === 401 ? 503 : status, data);
+  } catch (err) {
+    console.warn('[LOCAL-API] Remember user failed:', err.message);
+    return jsonResponse(res, 503, { message: 'No se pudo recordar el usuario en este equipo.', offline: true });
+  }
+};
+
+handlers['POST /api/auth/remembered-logins/forget'] = async (req, res, body) => {
+  if (body?.credentialId) await rememberedUsers.forget(String(body.credentialId), !!body.localOnly);
+  return jsonResponse(res, 200, { message: 'Usuario olvidado en este equipo' });
+};
+
+handlers['POST /api/auth/quick-login'] = async (req, res, body, route, query) => {
+  if (!body?.credentialId) return jsonResponse(res, 400, { message: 'Falta el usuario.' });
+  try {
+    const result = await rememberedUsers.quickLogin({
+      credentialId: String(body.credentialId),
+      pin: body.pin ? String(body.pin) : undefined,
+      forceLogout: query.forceLogout === 'true',
+      legalNotice: { employeeTermsVersion: body.employeeTermsVersion, employeeTermsHash: body.employeeTermsHash },
+      onStatus: (status) => loginEvents.emit('login-status', status),
+    });
+    if (result.status !== 200) return jsonResponse(res, result.status, result.data);
+    loginEvents.emit('login-success', result.session);
+    return jsonResponse(res, 200, rememberedUsers.sessionDto(result.session.user));
+  } catch (err) {
+    console.error('[LOCAL-API] Quick login error:', err.message);
+    return jsonResponse(res, 500, { message: 'Error interno al entrar con el usuario recordado.' });
+  }
+};
+
+// "Mi PIN" is cloud-only but available to every role (the default fallback only proxies for admins).
+for (const method of ['GET', 'PUT', 'DELETE']) {
+  handlers[`${method} /api/auth/me/pin`] = async (req, res, body) => proxyToCloud(req, res, method, req.url, body);
+}
 
 // ─── PRODUCTS ────────────────────────────────────────────
 

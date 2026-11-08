@@ -143,6 +143,21 @@ esté activo, `auth:get-cached-token-sync` devuelve vacío ([index.js:325](../sr
 > Con `contextIsolation:true`, el override de `removeItem` del preload no siempre alcanza al
 > renderer; por eso la detección de navegación a `/login` es el respaldo principal del logout.
 
+## 6 bis. Usuarios recordados (tarjetas + PIN)
+
+Tras un login con mail y contraseña, la web pide "recordar" al usuario en este equipo
+(`POST /api/auth/remembered-logins`). La nube devuelve `{credentialId, secret}` atado al
+`pos_device_id` de `app_config` (header `X-Nuventa-Device-Id`); [remembered-users.js](../src/main/remembered-users.js)
+guarda el secreto cifrado en `remembered_users` y el renderer solo ve la tarjeta.
+
+- Al abrir Nuventa el login muestra las tarjetas; con PIN (obligatorio para dueño/admin) se entra
+  por `POST /api/auth/quick-login`, que abre una sesión normal (mismo JWT que `/login`).
+- El logout **no** borra tarjetas. La nube las invalida al dar de baja, eliminar, resetear la
+  contraseña, desactivar la sucursal, restablecer el PIN o tras 10 PIN errados.
+- Offline: la tarjeta funciona con la copia PBKDF2 del PIN que se guarda en el primer uso online
+  en esta PC, con la misma ventana de 7 días y el mismo bloqueo de 5 intentos que el login por
+  contraseña. Un PIN que nunca se usó online en esta PC no se puede validar sin red.
+
 ## 7. Cifrado del token en reposo
 
 [token-crypto.js](../src/main/token-crypto.js) usa el `safeStorage` de Electron (cifrado a nivel

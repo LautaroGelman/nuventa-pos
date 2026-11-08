@@ -230,7 +230,7 @@ class AuthService {
   /**
    * Offline login — verify credentials against local DB.
    */
-  _offlineLogin(email, password, localUser) {
+  _offlineLogin(email, password, localUser, verifyCredential = null) {
     if (!localUser) {
       return {
         success: false,
@@ -277,12 +277,15 @@ class AuthService {
     }
 
     // Verify password (A03: soporta PBKDF2 nuevo y SHA-256 legacy, en tiempo constante)
-    if (!verifyPassword(password, localUser.pw_salt, localUser.pw_hash)) {
+    const credentialOk = verifyCredential
+      ? verifyCredential()
+      : verifyPassword(password, localUser.pw_salt, localUser.pw_hash);
+    if (!credentialOk) {
       failState.count = (failState.count || 0) + 1;
       if (failState.count >= 5) { failState.lockedUntil = Date.now() + 60000; failState.count = 0; }
       db.run('INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)', [failKey, JSON.stringify(failState)]);
       db.save();
-      return { success: false, error: 'Contraseña incorrecta.' };
+      return { success: false, error: verifyCredential ? 'PIN incorrecto.' : 'Contraseña incorrecta.', invalidCredential: true };
     }
     // Login offline OK → limpiar el contador de fallos
     db.run('DELETE FROM app_config WHERE key = ?', [failKey]);
@@ -466,6 +469,52 @@ class AuthService {
         error: `Error al conectar con el servidor: ${err.message}`,
       };
     }
+  }
+
+  /**
+   * Offline login from a remembered-user card. The caller already checked the PIN policy;
+   * `verifyPin` returns true when the typed PIN matches the local copy (or no PIN is needed).
+   */
+  offlineQuickLogin(email, verifyPin) {
+    const localUser = getDb().get('SELECT * FROM users WHERE email = ?', [email]);
+    return this._offlineLogin(email, null, localUser, verifyPin);
+  }
+
+  /**
+   * Finish an online quick login (card + PIN): same local bookkeeping as a password login,
+   * except the stored password hash is left untouched (we never see the password here).
+   */
+  async completeQuickLogin(email, result, notify = () => {}) {
+    const jwt = parseJwt(result.token);
+    const db = getDb();
+    const roles = Array.isArray(result.roles) ? result.roles : typeof result.roles === 'string' ? [result.roles] : [];
+    const now = new Date().toISOString();
+    const sucursalId = this._resolveSucursalId(result, jwt);
+    const values = {
+      client_id: result.clientId || jwt?.clientId || null,
+      sucursal_id: sucursalId,
+      employee_id: result.employeeId || jwt?.employeeId || null,
+      employee_name: result.employeeName || jwt?.employeeName || '',
+      client_name: result.clientName || jwt?.clientName || '',
+      roles: JSON.stringify(roles),
+    };
+    db.run(`UPDATE users SET client_id = ?, sucursal_id = ?, employee_id = ?, employee_name = ?,
+      client_name = ?, roles = ?, subscription_status = ?, last_token = ?, last_login_at = ?, last_online_at = ?
+      WHERE email = ?`, [values.client_id, values.sucursal_id, values.employee_id, values.employee_name,
+      values.client_name, values.roles, result.subscriptionStatus || 'ACTIVE', encryptToken(result.token), now, now, email]);
+    const set = (k, v) => db.run('INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)', [k, String(v ?? '')]);
+    set('auth_token', encryptToken(result.token));
+    for (const [k, v] of Object.entries(values)) set(k, v);
+    set('last_online_at', now);
+    set('cloud_session_revoked', '0');
+    db.save();
+
+    this._configureApiClient(result, jwt);
+    try { await require('./business-ui-preferences').syncPreferences(db, apiClient, Number(apiClient.clientId)); }
+    catch (error) { console.warn('[AUTH] Business preferences refresh unavailable:', error.message); }
+    const needsSync = await this._checkBranchDataStatus(result.sucursalId, result.clientId, notify);
+    this._currentUser = this._buildUserObject(result, jwt, email);
+    return { success: true, user: this._currentUser, token: result.token, needsSync, isOffline: false };
   }
 
   /**
@@ -818,4 +867,4 @@ class AuthService {
 
 const authService = new AuthService();
 
-module.exports = { authService, AuthService };
+module.exports = { authService, AuthService, hashPassword, verifyPassword, generateSalt };
