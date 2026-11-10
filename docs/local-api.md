@@ -131,9 +131,9 @@ DTOs en **camelCase** (forma que espera el frontend). Columnas en snake_case (ve
 | `POST /api/auth/logout` | [:342](../src/main/local-server.js#L342) | No-op (`{}`). El logout real lo maneja `index.js`. |
 | `GET /api/auth/remembered-logins/local` | [remembered-users.js](../src/main/remembered-users.js) | Tarjetas guardadas en esta PC (sin secreto). Solo existe en el POS. |
 | `POST /api/auth/remembered-logins` | idem | Con sesión online: pide la credencial a la nube, guarda el secreto cifrado y devuelve la tarjeta sin secreto. |
-| `POST /api/auth/remembered-logins/status` | idem | Consulta a la nube cuáles siguen valiendo y poda las demás; sin red devuelve la lista local. |
-| `POST /api/auth/remembered-logins/forget` | idem | Olvida la tarjeta (`localOnly` no avisa a la nube). |
-| `POST /api/auth/quick-login` | idem | Tarjeta + PIN. Online: agrega el secreto y llama a la nube; guarda copia PBKDF2 del PIN. Sin red: PIN local + ventana de 7 días (`authService.offlineQuickLogin`). Emite `login-success`. |
+| `POST /api/auth/remembered-logins/status` | idem | Consulta a la nube cuáles siguen valiendo y poda las demás; sin red devuelve la lista local. No exige JWT previo. |
+| `POST /api/auth/remembered-logins/forget` | idem | Olvida la tarjeta (`localOnly` no avisa a la nube). No exige JWT previo. |
+| `POST /api/auth/quick-login` | idem | Tarjeta + PIN. Online: agrega el secreto y llama a la nube; guarda copia PBKDF2 del PIN. Sin red: PIN local + ventana de 7 días (`authService.offlineQuickLogin`). Emite `login-success`. No exige JWT previo: las mutaciones públicas de login están en [public-auth-routes.js](../src/main/public-auth-routes.js). |
 | `GET/PUT/DELETE /api/auth/me/pin` | [local-server.js](../src/main/local-server.js) | Proxy a la nube para cualquier rol ("Mi PIN"). |
 
 ### Productos

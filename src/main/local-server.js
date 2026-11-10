@@ -3074,10 +3074,7 @@ function startLocalServer() {
         }
         // These public auth steps run before a token exists.
         const mutationPath = decodeURIComponent(req.url.split('?')[0]);
-        const isPublicAuthEndpoint = mutationPath === '/api/auth/login'
-          || mutationPath === '/api/auth/logout'
-          || mutationPath === '/api/auth/verify-device'
-          || mutationPath === '/api/auth/resend-verification-code';
+        const isPublicAuthEndpoint = require('./public-auth-routes').isPublicAuthMutation(mutationPath);
         if (!isPublicAuthEndpoint) {
           try {
             if (blockIfNoSessionToken(getDb(), res)) return;
