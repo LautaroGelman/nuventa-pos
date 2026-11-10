@@ -126,7 +126,6 @@ Definidos en `buildMenu()` ([index.js:509](src/main/index.js#L509)):
 |-------|--------|
 | `Ctrl+Shift+L` | Cerrar sesión |
 | `Ctrl+Shift+V` | Ir a Punto de Venta (`/sale-form`) |
-| `Ctrl+Shift+Y` | Forzar sincronización |
 | `Ctrl+R` | Recargar página |
 | `F12` | Alternar DevTools |
 

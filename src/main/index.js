@@ -931,11 +931,6 @@ function buildMenu() {
         },
         { type: 'separator' },
         {
-          label: 'Forzar sincronización',
-          accelerator: 'CmdOrCtrl+Shift+Y',
-          click: () => { if (syncService) syncService.forceSync(); },
-        },
-        {
           label: 'Estado offline',
           click: () => {
             const db = getDb();

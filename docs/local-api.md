@@ -44,7 +44,9 @@ El cierre y su preview incluyen gastos/devoluciones, y un fondo de cero se conse
 metadatos en `app_config` bajo `branch_metadata:<clientId>:<sucursalId>`. Sólo devuelve la sucursal
 activa; durante un corte reutiliza su último nombre conocido, incluso después de reiniciar. No hay
 migración de schema. Una respuesta de otra identidad no actualiza la caché. El propietario conserva
-su consulta remota de la lista completa; no se modifican permisos del backend.
+su consulta remota de la lista completa; no se modifican permisos del backend. Sin nube (sesión
+offline o sin conexión) el propietario también recibe la sucursal activa desde este handler, para
+seguir usando Caja e Inventario; el resto del panel muestra el aviso de "necesita internet".
 
 `startLocalServer()` ([local-server.js:1371](../src/main/local-server.js#L1371)) levanta un
 `http.Server` en `127.0.0.1` con un **puerto aleatorio** (`listen(0)`). Resuelve dos tipos de

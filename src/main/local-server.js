@@ -565,6 +565,17 @@ function isAdminOrOwner() {
   return roles.some((r) => ONLINE_ONLY_ROLES.includes(r.toUpperCase()) || ONLINE_ONLY_ROLES.includes(r));
 }
 
+/** True when the owner's branch list cannot come from the cloud (offline session or no connection). */
+async function cloudUnavailableForBranchList() {
+  const token = apiClient.token;
+  if (!token || require('./offline-session').isOfflineSession(token)) return true;
+  try {
+    return !(await apiClient.isOnline({ notifyRevocation: false }));
+  } catch {
+    return true;
+  }
+}
+
 function canManageInventory() {
   const roles = getUserRoles();
   const allowed = [...ONLINE_ONLY_ROLES, 'ROLE_INVENTARIO', 'ROLE_MULTIFUNCION'];
@@ -993,6 +1004,22 @@ handlers['GET /items/page'] = async (req, res, body, route, query) => {
 // The POS only caches the branch selected at login. Returning that branch
 // locally keeps the inventory selector usable offline without pretending that
 // uncached branches are available.
+/**
+ * Keeps the active branch's name/active flag in app_config so the branch list still shows it
+ * during an outage. Fed by the employee path below and by the owner's cloud list.
+ */
+function cacheActiveBranchMetadata(db, branches, clientId, sucursalId) {
+  const branch = Array.isArray(branches) ? branches.find((b) => Number(b?.id) === sucursalId
+    && (b.clientId == null || Number(b.clientId) === clientId)) : null;
+  if (!branch) return;
+  const key = `branch_metadata:${clientId}:${sucursalId}`;
+  const value = JSON.stringify({ id: sucursalId, name: typeof branch.name === 'string' ? branch.name.trim() : '',
+    active: branch.active !== false, clientId });
+  if (getConfigVal(db, key) !== value) db.transaction(() => {
+    db.run('INSERT OR REPLACE INTO app_config(key,value) VALUES (?,?)', [key, value]);
+  });
+}
+
 handlers['GET /sucursales'] = async (req, res, body, route) => {
   const db = getDb();
   const clientId = Number(getConfigVal(db, 'client_id'));
@@ -1013,16 +1040,7 @@ handlers['GET /sucursales'] = async (req, res, body, route) => {
       if (!sameIdentity()) return jsonResponse(res, 409, { error: 'La sesión cambió durante la consulta.' });
       const branches = await apiClient.getSucursales();
       if (!sameIdentity()) return jsonResponse(res, 409, { error: 'La sesión cambió durante la consulta.' });
-      const branch = Array.isArray(branches) ? branches.find((b) => Number(b.id) === sucursalId
-        && (b.clientId == null || Number(b.clientId) === clientId)) : null;
-      if (branch) {
-        const metadata = { id: sucursalId, name: typeof branch.name === 'string' ? branch.name.trim() : '',
-          active: branch.active !== false, clientId };
-        const value = JSON.stringify(metadata);
-        if (getConfigVal(db, key) !== value) db.transaction(() => {
-          db.run('INSERT OR REPLACE INTO app_config(key,value) VALUES (?,?)', [key, value]);
-        });
-      }
+      cacheActiveBranchMetadata(db, branches, clientId, sucursalId);
     }
   } catch (err) {
     const cloudError = parseCloudHttpError(err);
@@ -3263,12 +3281,26 @@ function startLocalServer() {
           return await proxyToCloud(req, res, req.method, req.url, body);
         }
 
-        const localCashierBranchList = req.method === 'GET'
-          && subpath === '/sucursales'
-          && !getUserRoles().some((role) => ['ROLE_PROPIETARIO', 'ROLE_OWNER'].includes(String(role).toUpperCase()));
+        // The owner lists every branch from the cloud. Without cloud (offline session or no
+        // connection) the panel would stay blocked on "No pudimos cargar tus sucursales", so the
+        // owner gets this PC's branch from the local handler and can keep using Caja e Inventario.
+        const isBranchList = req.method === 'GET' && subpath === '/sucursales';
+        const isOwnerUser = getUserRoles().some((role) => ['ROLE_PROPIETARIO', 'ROLE_OWNER'].includes(String(role).toUpperCase()));
+        const localCashierBranchList = isBranchList && (!isOwnerUser || await cloudUnavailableForBranchList());
         if (route.clientId && isCloudOnlyRoute(subpath) && !localCashierBranchList) {
           if (isAdminOrOwner()) {
             const fullUrl = req.url; // preserve original URL with query params
+            if (isBranchList) {
+              // Owner online: remember the active branch's name for a later outage.
+              const db = getDb();
+              const activeClient = Number(getConfigVal(db, 'client_id'));
+              const activeBranch = Number(getConfigVal(db, 'sucursal_id'));
+              return await proxyToCloud(req, res, req.method, fullUrl, body, { onSuccessJson: (branches) => {
+                if (Number(route.clientId) === activeClient && Number.isSafeInteger(activeBranch) && activeBranch > 0) {
+                  cacheActiveBranchMetadata(db, branches, activeClient, activeBranch);
+                }
+              } });
+            }
             return await proxyToCloud(req, res, req.method, fullUrl, body);
           }
           return jsonResponse(res, 403, {
