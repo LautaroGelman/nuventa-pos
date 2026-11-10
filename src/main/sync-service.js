@@ -12,6 +12,9 @@ const { BundleSyncV2 } = require('./sync-bundle-v2');
 // Login and branch changes may download the catalog without uploading operations.
 const SYNC_INTERVAL_MS = 60 * 60 * 1000;
 const CASH_STATE_RETRY_MS = 15 * 1000;
+// Without a manual sync button, pending sales/returns/movements must not wait for the hourly cycle:
+// while something is pending (online session), the 15 s check retries the upload at most once a minute.
+const PENDING_UPLOAD_RETRY_MS = 60 * 1000;
 const V2_REPROBE_MS = 15 * 60 * 1000;
 const BATCH_SIZE = 20;
 const TIENDANUBE_POLL_MS = 15_000;
@@ -96,6 +99,7 @@ class SyncService extends EventEmitter {
     this._tiendanubeDebounce = null;
     this._tiendanubePolling = false;
     this._successfulCycles = 0;
+    this._lastPendingUploadAt = -Infinity;
   }
 
   start() {
@@ -176,12 +180,33 @@ class SyncService extends EventEmitter {
     [status, apiClient.clientId, apiClient.sucursalId, apiClient.employeeId]);
   }
 
+  /** Sales, returns or cash movements still waiting to reach the cloud (online sessions only). */
+  _hasPendingUploads() {
+    if (!apiClient.token || !apiClient.clientId || !apiClient.sucursalId
+        || require('./offline-session').isOfflineSession(apiClient.token)) return false;
+    const db = getDb();
+    if (db.get(`SELECT 1 FROM sync_outbox WHERE state='PENDING' AND client_id=? AND sucursal_id=? LIMIT 1`,
+      [Number(apiClient.clientId), Number(apiClient.sucursalId)])) return true;
+    return !!(db.get("SELECT 1 FROM sales WHERE sync_status='pending' LIMIT 1")
+      || db.get("SELECT 1 FROM returns WHERE sync_status='pending' LIMIT 1")
+      || db.get("SELECT 1 FROM cash_movements WHERE sync_status='pending' LIMIT 1"));
+  }
+
   _retryPendingCashState() {
-    // Durable state survives an offline close and an application restart. Ordinary sales
-    // still wait for the hourly/manual cycle. Do not queue duplicate retries while running.
+    // Durable state survives an offline close and an application restart. Pending sales and
+    // other operations retry about once a minute (there is no manual sync button anymore);
+    // the hourly cycle still refreshes everything. Do not queue duplicate retries while running.
     if (this._running) return;
     if (this._hasPendingCashSession()) void this.forceSync({ urgent: true });
     else if (this._hasPendingCashSession('OPEN')) void this._tick({ cashStateOnly: true, urgent: true });
+    else {
+      let pending = false;
+      try { pending = this._hasPendingUploads(); } catch { /* Database may be unavailable during startup/shutdown. */ }
+      if (pending && Date.now() - this._lastPendingUploadAt >= PENDING_UPLOAD_RETRY_MS) {
+        this._lastPendingUploadAt = Date.now();
+        void this.forceSync({ urgent: true });
+      }
+    }
   }
 
   async _tick({ uploadMutations = true, urgent = false, cashStateOnly = false } = {}) {

@@ -179,3 +179,28 @@ test('un rechazo permanente v1 pone su outbox en cuarentena', () => {
   assert.match(calls[0].sql, /state = 'QUARANTINED'/);
   assert.deepEqual(calls[0].params, ['HTTP 422', 'returns', 7]);
 });
+
+test('sin botón manual: con operaciones pendientes reintenta subirlas cada minuto, no cada hora', (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'] });
+  const service = new SyncService();
+  let pending = true;
+  const cycles = [];
+  service._hasPendingCashSession = () => false;
+  service._hasPendingUploads = () => pending;
+  service._tick = async (options) => cycles.push(options);
+  try {
+    service.start();
+    // Al arrancar (p. ej. al volver a entrar con conexión) sube enseguida lo pendiente.
+    assert.deepEqual(cycles, [{ uploadMutations: false }, { urgent: true }]);
+    t.mock.timers.tick(45_000);
+    assert.equal(cycles.length, 2, 'no reintenta antes del minuto');
+    t.mock.timers.tick(15_000);
+    assert.equal(cycles.length, 3);
+    pending = false;
+    t.mock.timers.tick(120_000);
+    assert.equal(cycles.length, 3, 'sin pendientes no hay red extra');
+  } finally {
+    service.stop();
+    t.mock.timers.reset();
+  }
+});

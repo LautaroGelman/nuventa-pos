@@ -52,19 +52,23 @@ conserva; una prueba inválida conserva la venta pero genera un incidente. Dos c
 ## Cadencia y diagnóstico
 
 - Ventas, devoluciones y movimientos: guardado durable y actualización del contador, sin envío inmediato.
-- Sincronización completa automática: cada 60 minutos; el botón manual puede adelantarla.
+- Sincronización completa automática: cada 60 minutos. No hay sincronización manual (se quitó el
+  botón de la barra y "Forzar sincronización" del menú): todo es automático.
 - Cerrar una caja dispara inmediatamente un ciclo completo después de persistir el cierre. También
   lo hace el reintento idempotente del cierre. Si hay otro ciclo en vuelo, queda un ciclo urgente
-  encolado sin perder esa prioridad ante posteriores pedidos manuales o descargas de catálogo.
+  encolado sin perder esa prioridad ante pedidos posteriores o descargas de catálogo.
 - El ciclo urgente v2 ignora `next_retry_at` de la cola inicial y supera el presupuesto ordinario
   de 20 lotes. Mantiene el orden, las dependencias, los límites de 50 operaciones/1 MiB por pedido
   y la cuarentena. Cada operación se intenta una sola vez por ciclo; los errores no generan un bucle.
 - Cada 15 segundos se revisan aperturas/cierres pendientes del empleado, cliente y sucursal activos.
   Un cierre pendiente reintenta el ciclo urgente, incluso después de reiniciar e ingresar. Una
   apertura pendiente se publica sin enviar ventas ni movimientos. En v2 respeta el cierre previo.
+- En esa misma revisión, si hay ventas, devoluciones o movimientos pendientes y la sesión es online,
+  se intenta subirlos como mucho una vez por minuto (`PENDING_UPLOAD_RETRY_MS`), y enseguida al
+  arrancar el servicio (por ejemplo, al volver a entrar con conexión). Sin pendientes no hay red extra.
 - Inicio de sesión y selección de sucursal descargan catálogo sin mutaciones; las cajas pendientes
-  tienen el tratamiento separado anterior. Las ventas solas conservan la cadencia horaria/manual.
-- Sin cierres pendientes, los errores esperan al ciclo horario/manual. En ciclos ordinarios se
+  tienen el tratamiento separado anterior. Las ventas pendientes siguen el reintento por minuto.
+- Sin cierres pendientes, los errores esperan al próximo reintento por minuto o al ciclo horario. En ciclos ordinarios se
   conservan el máximo de 20 lotes y el backoff de cada operación.
 - El fallback v1 conserva lotes de 20 filas y reintenta las cajas pendientes cada 15 segundos;
   no cierra una sesión que tenga ventas, devoluciones o movimientos sin confirmar.
