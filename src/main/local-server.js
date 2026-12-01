@@ -263,6 +263,8 @@ function jsonResponse(res, statusCode, data) {
 // supera el límite destruimos la conexión y resolvemos null para que el caller devuelva 413.
 const PARSE_BODY_MAX_BYTES = 1_048_576; // 1 MB
 const IMAGE_UPLOAD_BODY_MAX_BYTES = (2 * 1024 * 1024) + (64 * 1024);
+// El backend acepta hasta 20 MB de archivo; se suma margen para el resto del multipart (mapeo, request).
+const PRODUCT_IMPORT_BODY_MAX_BYTES = (21 * 1024 * 1024);
 function parseBody(req) {
   return new Promise((resolve) => {
     let body = '';
@@ -587,7 +589,7 @@ function canManageInventory() {
 // Used for admin/owner routes that don't have local implementations
 // (dashboard, reports, finance, employees, daily-close, etc.)
 
-async function proxyToCloud(req, res, method, fullUrl, body, { rawBody = false, rawResponse = false, onSuccessJson = null } = {}) {
+async function proxyToCloud(req, res, method, fullUrl, body, { rawBody = false, rawResponse = false, onSuccessJson = null, timeoutMs = 20000 } = {}) {
   const db = getDb();
   const rawToken = getConfigVal(db, 'auth_token');
   const token = rawToken ? decryptToken(rawToken) : null;
@@ -618,7 +620,7 @@ async function proxyToCloud(req, res, method, fullUrl, body, { rawBody = false, 
   let timeout = null;
   try {
     const controller = new AbortController();
-    timeout = setTimeout(() => controller.abort(), 20000);
+    timeout = setTimeout(() => controller.abort(), timeoutMs);
     fetchOpts.signal = controller.signal;
 
     const cloudRes = await fetch(cloudUrl, fetchOpts);
@@ -3194,6 +3196,31 @@ function startLocalServer() {
             return jsonResponse(res, 413, { error: 'La imagen optimizada supera el límite permitido de 2 MB.' });
           }
           return await proxyToCloud(req, res, req.method, req.url, rawImageBody, { rawBody: true });
+        }
+
+        // Import de productos (Excel/CSV): el archivo viaja como multipart y la plantilla vuelve como
+        // .xlsx binario. Por el camino JSON genérico la nube recibía 'application/json' → 500.
+        const productImportMatch = subpath.match(/^\/product-import\/(preview|validate|execute|template)$/);
+        if (productImportMatch) {
+          if (!canManageInventory()) {
+            return jsonResponse(res, 403, { error: 'No tenés permisos para importar productos.' });
+          }
+          const step = productImportMatch[1];
+          if (step === 'template' && req.method === 'GET') {
+            return await proxyToCloud(req, res, req.method, req.url, {}, { rawResponse: true });
+          }
+          if (step !== 'template' && req.method === 'POST') {
+            if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('multipart/form-data;')) {
+              return jsonResponse(res, 415, { error: 'El archivo debe enviarse como multipart/form-data.' });
+            }
+            if (blockIfSessionRevoked(getDb(), res)) return;
+            const rawImport = await parseRawBody(req, PRODUCT_IMPORT_BODY_MAX_BYTES);
+            if (rawImport === null) {
+              return jsonResponse(res, 413, { error: 'El archivo supera el tamaño máximo permitido (20MB).' });
+            }
+            return await proxyToCloud(req, res, req.method, req.url, rawImport,
+              { rawBody: true, timeoutMs: step === 'execute' ? 180000 : 60000 });
+          }
         }
 
         // ── Local product images (cached offline) ──────────

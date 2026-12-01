@@ -65,6 +65,37 @@ app.whenReady().then(async()=>{
     assert.equal(wrongBranch.status,403);assert.equal(fiscalHits,1);
     record('cashier_arca_pdf_preserves_binary_and_branch_scope',{passed:true});
   }finally{await new Promise(resolve=>fiscalServer.close(resolve));apiClient.setBaseUrl('http://127.0.0.1:9');}
+  const importSeen=[];const templateBytes=Buffer.from([80,75,3,4,20,0,128,255,0,10]);
+  const importServer=require('http').createServer((req,res)=>{const chunks=[];req.on('data',c=>chunks.push(c));req.on('end',()=>{
+    importSeen.push({url:req.url,type:req.headers['content-type'],body:Buffer.concat(chunks)});
+    if(req.method==='GET'){res.writeHead(200,{'Content-Type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});return res.end(templateBytes);}
+    res.writeHead(200,{'Content-Type':'application/json'});res.end('{"ok":true}');});});
+  await new Promise(resolve=>importServer.listen(0,'127.0.0.1',resolve));
+  apiClient.setBaseUrl('http://127.0.0.1:'+importServer.address().port);
+  db.run("UPDATE app_config SET value='[\"ROLE_PROPIETARIO\"]' WHERE key='roles'");
+  try{
+    const base=`http://127.0.0.1:${port}/api/client-panel/1/sucursales/1/product-import`;
+    const xlsxBytes=Buffer.from([80,75,3,4,0,1,2,128,255,13,10,0]);
+    for(const step of ['preview','validate','execute']){
+      const form=new FormData();form.append('file',new Blob([xlsxBytes]),'plantilla.xlsx');
+      if(step!=='preview')form.append(step==='validate'?'mapping':'request',new Blob(['{}'],{type:'application/json'}));
+      const r=await fetch(`${base}/${step}`,{method:'POST',body:form});
+      assert.equal(r.status,200,step);
+      const seen=importSeen.at(-1);
+      assert.match(seen.type,/^multipart\/form-data; boundary=/,step);
+      assert.ok(seen.body.includes(xlsxBytes),step+' keeps the file bytes');
+    }
+    const asJson=await fetch(`${base}/preview`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    assert.equal(asJson.status,415);
+    const template=await fetch(`${base}/template`);
+    assert.equal(template.status,200);assert.deepEqual(Buffer.from(await template.arrayBuffer()),templateBytes);
+    db.run("UPDATE app_config SET value='[\"ROLE_CAJERO\"]' WHERE key='roles'");
+    const cashierForm=new FormData();cashierForm.append('file',new Blob([xlsxBytes]),'plantilla.xlsx');
+    const before=importSeen.length;
+    assert.equal((await fetch(`${base}/preview`,{method:'POST',body:cashierForm})).status,403);
+    assert.equal(importSeen.length,before);
+    record('product_import_keeps_multipart_and_binary_template',{passed:true});
+  }finally{db.run("UPDATE app_config SET value='[\"ROLE_CAJERO\"]' WHERE key='roles'");await new Promise(resolve=>importServer.close(resolve));apiClient.setBaseUrl('http://127.0.0.1:9');}
   reset();record('negative_payment',await request('/sales',sale({payments:[{paymentMethod:'EFECTIVO',amount:-100}]})));
   reset();record('missing_payment',await request('/sales',sale({payments:[]})));
   reset();record('mismatched_total',await request('/sales',sale({finalTotal:1})));
