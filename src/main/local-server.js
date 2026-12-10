@@ -3248,9 +3248,9 @@ function startLocalServer() {
         }
 
         // ── Role-based routing ────────────────────────────
-        // Legal evidence is authoritative in the cloud; every commerce role can read/close its own notice.
-        const legalNoticeRoute = ['/api/client-panel/legal-notices', '/api/subscription/retention-notices'].includes(pathname) && req.method === 'GET'
-          || /^\/api\/client-panel\/legal-notices\/[a-f0-9]{64}\/dismiss$/.test(pathname) && req.method === 'POST';
+        // Legal evidence is authoritative in the cloud; every commerce role can read/close its own notice
+        // (y el dueño o un administrador aceptan los términos vigentes).
+        const legalNoticeRoute = require('./legal-publication-routes').isCloudLegalNoticeRoute(pathname, req.method);
         const legalPublicRoute = req.method === 'GET' && require('./legal-publication-routes').isPublicLegalPath(pathname);
         if (legalPublicRoute) return await require('./legal-publication-routes').proxyPublicLegal(req, res, apiClient.baseUrl);
         if (legalNoticeRoute) return await proxyToCloud(req, res, req.method, req.url, body);

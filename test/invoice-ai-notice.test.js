@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { handle } = require('../src/main/purchase-receipt-routes');
 const { ApiClient } = require('../src/main/api-client');
-const { isPublicLegalPath, proxyPublicLegal } = require('../src/main/legal-publication-routes');
+const { isPublicLegalPath, proxyPublicLegal, isCloudLegalNoticeRoute } = require('../src/main/legal-publication-routes');
 
 function context(method = 'GET', token = 'synthetic') {
   return { req: { method, url: '/api/client-panel/1/sucursales/2/purchase-receipts/ai-notice' }, res: {},
@@ -85,4 +85,13 @@ test('legal public proxy allows only document reads, without business credential
     assert.equal(status,200); assert.equal(content,'Synthetic full legal document');
     assert.equal(requests[0].options.headers.Authorization,undefined);
   } finally {global.fetch=original;}
+});
+test('avisos legales del comercio y aceptación de términos van a la nube; nada más', () => {
+  const hash = 'a'.repeat(64);
+  for (const [path, method] of [['/api/client-panel/legal-notices','GET'],['/api/client-panel/legal-notices/pending-acceptance','GET'],
+    ['/api/subscription/retention-notices','GET'],[`/api/client-panel/legal-notices/${hash}/dismiss`,'POST'],
+    [`/api/client-panel/legal-notices/${hash}/accept`,'POST']]) assert.equal(isCloudLegalNoticeRoute(path, method), true, `${method} ${path}`);
+  for (const [path, method] of [['/api/client-panel/legal-notices/pending-acceptance','POST'],[`/api/client-panel/legal-notices/${hash}/accept`,'GET'],
+    ['/api/client-panel/legal-notices/abc/accept','POST'],[`/api/client-panel/legal-notices/${hash}/accept/extra`,'POST'],
+    [`/api/client-panel/legal-notices/${hash}/delete`,'POST'],['/api/super-admin/legal-publications','GET']]) assert.equal(isCloudLegalNoticeRoute(path, method), false, `${method} ${path}`);
 });
