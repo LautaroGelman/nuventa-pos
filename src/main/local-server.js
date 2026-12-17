@@ -3060,358 +3060,385 @@ function routeRequest(method, pathname, route) {
 
 // ── Start / Stop server ──────────────────────────────────
 
-function startLocalServer() {
-  return new Promise((resolve, reject) => {
-    server = http.createServer(async (req, res) => {
-      // R4-#18: decodeURIComponent puede lanzar URIError ante un % malformado en la URL; sin try/catch
-      // eso tumbaba el handler de la request. Defensivo.
-      let pathname;
+// ── Manejo de pedidos ────────────────────────────────────
+// handleHttpRequest: lo propio del servidor HTTP de Electron (URL, origen, CORS, archivos estáticos).
+// dispatchApiRequest: el núcleo /api/* (sesión, ruteo por rol, handlers locales y proxy a la nube).
+// La app móvil llama a dispatchApiRequest con req/res simulados desde su Web Worker, sin servidor HTTP.
+
+async function handleHttpRequest(req, res) {
+  // R4-#18: decodeURIComponent puede lanzar URIError ante un % malformado en la URL; sin try/catch
+  // eso tumbaba el handler de la request. Defensivo.
+  let pathname;
+  try {
+    pathname = decodeURIComponent(req.url.split('?')[0]);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain', ...SECURITY_HEADERS });
+    return res.end('Bad request');
+  }
+
+  const isApi = pathname.startsWith('/api/');
+
+  // R4-#12/#46: bloquear /api/* desde un origen web externo (CSRF/DNS-rebinding desde una pestaña del
+  // navegador del cajero). El renderer (sin Origin de navegador / origen confiable) pasa.
+  if (isApi && !isAllowedApiOrigin(req.headers.origin)) {
+    return jsonResponse(res, 403, { error: 'Origen no autorizado.' });
+  }
+
+  // R6-#44: endurecer el gate para mutaciones locales (ventas/devoluciones/caja/gastos).
+  // (a) file:// rechazado: una página HTML del disco tiene el mismo acceso de red que una web
+  //     externa; no debe poder operar la caja aunque el server sea loopback.
+  // (b) El token de sesión se exige en dispatchApiRequest (vale también para la app móvil).
+  const isMutation = isApi && (req.method === 'POST' || req.method === 'PUT'
+    || req.method === 'PATCH' || req.method === 'DELETE');
+  if (isMutation && !isAllowedMutationOrigin(req.headers.origin)) {
+    return jsonResponse(res, 403, { error: 'Origen no autorizado para esta operación.' });
+  }
+
+  // Handle CORS preflight (sin ACAO:* — solo se refleja un origen confiable)
+  if (req.method === 'OPTIONS') {
+    const origin = req.headers.origin;
+    const headers = {
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Access-Control-Max-Age': '86400',
+    };
+    if (origin && isAllowedApiOrigin(origin)) {
+      headers['Access-Control-Allow-Origin'] = origin;
+      headers['Vary'] = 'Origin';
+    }
+    res.writeHead(200, headers);
+    return res.end();
+  }
+
+  // Non-API requests → serve static web files from resources/web
+  if (!isApi) {
+    return serveStaticFile(pathname, res);
+  }
+
+  return dispatchApiRequest(req, res);
+}
+
+/**
+ * Núcleo de /api/*. Recibe un req/res con la forma mínima de Node (method, url, headers,
+ * eventos data/end/error y destroy; writeHead, setHeader, end, headersSent) y responde por res.
+ */
+async function dispatchApiRequest(req, res) {
+  let pathname;
+  try {
+    pathname = decodeURIComponent(req.url.split('?')[0]);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain', ...SECURITY_HEADERS });
+    return res.end('Bad request');
+  }
+
+  const isMutation = req.method === 'POST' || req.method === 'PUT'
+    || req.method === 'PATCH' || req.method === 'DELETE';
+
+  // R6-#44 (b): token de sesión requerido para mutar. Cualquier proceso local (script, curl, etc.)
+  // que no haya pasado por el login no tiene el token en app_config y queda bloqueado con 401.
+  if (isMutation) {
+    // These public auth steps run before a token exists.
+    const isPublicAuthEndpoint = require('./public-auth-routes').isPublicAuthMutation(pathname);
+    if (!isPublicAuthEndpoint) {
       try {
-        pathname = decodeURIComponent(req.url.split('?')[0]);
-      } catch {
-        res.writeHead(400, { 'Content-Type': 'text/plain', ...SECURITY_HEADERS });
-        return res.end('Bad request');
+        if (blockIfNoSessionToken(getDb(), res)) return;
+      } catch (_) {
+        return jsonResponse(res, 401, { error: 'No hay sesión activa.' });
       }
+    }
+  }
 
-      const isApi = pathname.startsWith('/api/');
-
-      // R4-#12/#46: bloquear /api/* desde un origen web externo (CSRF/DNS-rebinding desde una pestaña del
-      // navegador del cajero). El renderer (sin Origin de navegador / origen confiable) pasa.
-      if (isApi && !isAllowedApiOrigin(req.headers.origin)) {
-        return jsonResponse(res, 403, { error: 'Origen no autorizado.' });
-      }
-
-      // R6-#44: endurecer el gate para mutaciones locales (ventas/devoluciones/caja/gastos).
-      // (a) file:// rechazado: una página HTML del disco tiene el mismo acceso de red que una web
-      //     externa; no debe poder operar la caja aunque el server sea loopback.
-      // (b) Token de sesión requerido: cualquier proceso local (script, curl, etc.) que no haya
-      //     pasado por el login no tiene el token en app_config y queda bloqueado con 401.
-      const isMutation = isApi && (req.method === 'POST' || req.method === 'PUT'
-        || req.method === 'PATCH' || req.method === 'DELETE');
-      if (isMutation) {
-        if (!isAllowedMutationOrigin(req.headers.origin)) {
-          return jsonResponse(res, 403, { error: 'Origen no autorizado para esta operación.' });
-        }
-        // These public auth steps run before a token exists.
-        const mutationPath = decodeURIComponent(req.url.split('?')[0]);
-        const isPublicAuthEndpoint = require('./public-auth-routes').isPublicAuthMutation(mutationPath);
-        if (!isPublicAuthEndpoint) {
-          try {
-            if (blockIfNoSessionToken(getDb(), res)) return;
-          } catch (_) {
-            return jsonResponse(res, 401, { error: 'No hay sesión activa.' });
-          }
-        }
-      }
-
-      // R8-#33: los GET de datos de negocio (/items, /sales, /cash-sessions/*, /registers,
-      // /returns, /expenses) también requieren sesión activa. Cualquier proceso local sin token
-      // (curl, malware, XSS de página local) podía leer catálogo con costos, totales de caja,
-      // PII de ventas, etc. sin autenticación. Excluimos sólo /api/auth/* y session-status.
-      if (isApi && req.method === 'GET') {
-        const getPath = decodeURIComponent(req.url.split('?')[0]);
-        const isAuthGet = getPath === '/api/auth/me'
-          || getPath === '/api/auth/session-status'
-          || getPath.startsWith('/api/auth/')
-          || require('./legal-publication-routes').isPublicLegalPath(getPath);
-        if (!isAuthGet) {
-          try {
-            if (blockIfNoSessionToken(getDb(), res)) return;
-          } catch (_) {
-            return jsonResponse(res, 401, { error: 'No hay sesión activa.' });
-          }
-        }
-      }
-
-      // Handle CORS preflight (sin ACAO:* — solo se refleja un origen confiable)
-      if (req.method === 'OPTIONS') {
-        const origin = req.headers.origin;
-        const headers = {
-          'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-          'Access-Control-Max-Age': '86400',
-        };
-        if (origin && isAllowedApiOrigin(origin)) {
-          headers['Access-Control-Allow-Origin'] = origin;
-          headers['Vary'] = 'Origin';
-        }
-        res.writeHead(200, headers);
-        return res.end();
-      }
-
-      // Non-API requests → serve static web files from resources/web
-      if (!isApi) {
-        return serveStaticFile(pathname, res);
-      }
-
+  // R8-#33: los GET de datos de negocio (/items, /sales, /cash-sessions/*, /registers,
+  // /returns, /expenses) también requieren sesión activa. Cualquier proceso local sin token
+  // (curl, malware, XSS de página local) podía leer catálogo con costos, totales de caja,
+  // PII de ventas, etc. sin autenticación. Excluimos sólo /api/auth/* y session-status.
+  if (req.method === 'GET') {
+    const isAuthGet = pathname === '/api/auth/me'
+      || pathname === '/api/auth/session-status'
+      || pathname.startsWith('/api/auth/')
+      || require('./legal-publication-routes').isPublicLegalPath(pathname);
+    if (!isAuthGet) {
       try {
-        const query = parseQuery(req.url);
-        const route = parseRoute(req.url);
-        const subpath = route.subpath.split('?')[0];
+        if (blockIfNoSessionToken(getDb(), res)) return;
+      } catch (_) {
+        return jsonResponse(res, 401, { error: 'No hay sesión activa.' });
+      }
+    }
+  }
 
-        const receiptRoute = subpath === '/purchase-receipts' || subpath.startsWith('/purchase-receipts/');
-        if (receiptRoute) {
-          const receiptDb = getDb();
-          if (Number(route.clientId) !== Number(getConfigVal(receiptDb, 'client_id')) || Number(route.sucursalId) !== Number(getConfigVal(receiptDb, 'sucursal_id')))
-            return jsonResponse(res, 403, { message: 'El ingreso debe corresponder a la sucursal activa.' });
-          if (!canManageInventory()) return jsonResponse(res, 403, { message: 'No tenés permisos para ingresar mercadería.' });
-          if (req.method !== 'GET' && blockIfSessionRevoked(receiptDb, res)) return;
-          if (/^\/purchase-receipts\/documents\/[0-9a-f-]+\/files$/.test(subpath) && req.method === 'POST') {
-            if (!String(req.headers['content-type'] || '').startsWith('multipart/form-data;')) return jsonResponse(res, 415, { message: 'Usá multipart/form-data para subir la factura.' });
-            const raw = await parseRawBody(req, 21 * 1024 * 1024);
-            if (!raw) return jsonResponse(res, 413, { message: 'El comprobante supera 20 MB.' });
-            return await proxyToCloud(req, res, req.method, req.url, raw, { rawBody: true });
-          }
-          if (/^\/purchase-receipts\/documents\/[0-9a-f-]+\/files\/[0-9a-f-]+$/.test(subpath) && req.method === 'GET')
-            return await proxyToCloud(req, res, req.method, req.url, {}, { rawResponse: true });
+
+  try {
+    const query = parseQuery(req.url);
+    const route = parseRoute(req.url);
+    const subpath = route.subpath.split('?')[0];
+
+    const receiptRoute = subpath === '/purchase-receipts' || subpath.startsWith('/purchase-receipts/');
+    if (receiptRoute) {
+      const receiptDb = getDb();
+      if (Number(route.clientId) !== Number(getConfigVal(receiptDb, 'client_id')) || Number(route.sucursalId) !== Number(getConfigVal(receiptDb, 'sucursal_id')))
+        return jsonResponse(res, 403, { message: 'El ingreso debe corresponder a la sucursal activa.' });
+      if (!canManageInventory()) return jsonResponse(res, 403, { message: 'No tenés permisos para ingresar mercadería.' });
+      if (req.method !== 'GET' && blockIfSessionRevoked(receiptDb, res)) return;
+      if (/^\/purchase-receipts\/documents\/[0-9a-f-]+\/files$/.test(subpath) && req.method === 'POST') {
+        if (!String(req.headers['content-type'] || '').startsWith('multipart/form-data;')) return jsonResponse(res, 415, { message: 'Usá multipart/form-data para subir la factura.' });
+        const raw = await parseRawBody(req, 21 * 1024 * 1024);
+        if (!raw) return jsonResponse(res, 413, { message: 'El comprobante supera 20 MB.' });
+        return await proxyToCloud(req, res, req.method, req.url, raw, { rawBody: true });
+      }
+      if (/^\/purchase-receipts\/documents\/[0-9a-f-]+\/files\/[0-9a-f-]+$/.test(subpath) && req.method === 'GET')
+        return await proxyToCloud(req, res, req.method, req.url, {}, { rawResponse: true });
+    }
+
+    // Fiscal receipts are fetched online for printing, including cashier sessions.
+    // Preserve PDF bytes; decoding them as text corrupts embedded fonts and images.
+    const fiscalPdf = /^\/arca\/invoices\/\d+\/pdf$/.test(subpath);
+    const fiscalBySale = /^\/arca\/invoices\/by-sale\/\d+$/.test(subpath);
+    if (req.method === 'GET' && (fiscalPdf || fiscalBySale)) {
+      const db = getDb();
+      if (Number(route.clientId) !== Number(getConfigVal(db, 'client_id'))
+          || Number(route.sucursalId) !== Number(getConfigVal(db, 'sucursal_id'))) {
+        return jsonResponse(res, 403, { error: 'El comprobante debe corresponder a la sucursal activa.' });
+      }
+      return await proxyToCloud(req, res, req.method, req.url, {}, { rawResponse: fiscalPdf });
+    }
+
+    // Excepción binaria acotada: preservar el multipart y su boundary hacia la nube.
+    const isProductImageRoute = /^\/items\/\d+\/image$/.test(subpath);
+    if (isProductImageRoute && (req.method === 'PUT' || req.method === 'DELETE')) {
+      if (!canManageInventory()) {
+        return jsonResponse(res, 403, { error: 'No tenés permisos para modificar imágenes de productos.' });
+      }
+      if (req.method === 'DELETE') {
+        return await proxyToCloud(req, res, req.method, req.url, {});
+      }
+      if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('multipart/form-data;')) {
+        return jsonResponse(res, 415, { error: 'La imagen debe enviarse como multipart/form-data.' });
+      }
+      const rawImageBody = await parseRawBody(req, IMAGE_UPLOAD_BODY_MAX_BYTES);
+      if (rawImageBody === null) {
+        return jsonResponse(res, 413, { error: 'La imagen optimizada supera el límite permitido de 2 MB.' });
+      }
+      return await proxyToCloud(req, res, req.method, req.url, rawImageBody, { rawBody: true });
+    }
+
+    // Import de productos (Excel/CSV): el archivo viaja como multipart y la plantilla vuelve como
+    // .xlsx binario. Por el camino JSON genérico la nube recibía 'application/json' → 500.
+    const productImportMatch = subpath.match(/^\/product-import\/(preview|validate|execute|template)$/);
+    if (productImportMatch) {
+      if (!canManageInventory()) {
+        return jsonResponse(res, 403, { error: 'No tenés permisos para importar productos.' });
+      }
+      const step = productImportMatch[1];
+      if (step === 'template' && req.method === 'GET') {
+        return await proxyToCloud(req, res, req.method, req.url, {}, { rawResponse: true });
+      }
+      if (step !== 'template' && req.method === 'POST') {
+        if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('multipart/form-data;')) {
+          return jsonResponse(res, 415, { error: 'El archivo debe enviarse como multipart/form-data.' });
         }
+        if (blockIfSessionRevoked(getDb(), res)) return;
+        const rawImport = await parseRawBody(req, PRODUCT_IMPORT_BODY_MAX_BYTES);
+        if (rawImport === null) {
+          return jsonResponse(res, 413, { error: 'El archivo supera el tamaño máximo permitido (20MB).' });
+        }
+        return await proxyToCloud(req, res, req.method, req.url, rawImport,
+          { rawBody: true, timeoutMs: step === 'execute' ? 180000 : 60000 });
+      }
+    }
 
-        // Fiscal receipts are fetched online for printing, including cashier sessions.
-        // Preserve PDF bytes; decoding them as text corrupts embedded fonts and images.
-        const fiscalPdf = /^\/arca\/invoices\/\d+\/pdf$/.test(subpath);
-        const fiscalBySale = /^\/arca\/invoices\/by-sale\/\d+$/.test(subpath);
-        if (req.method === 'GET' && (fiscalPdf || fiscalBySale)) {
+    // ── Local product images (cached offline) ──────────
+    const localImageMatch = subpath.match(/^\/api\/local-product-images\/(\d+)\/(image|thumbnail)$/);
+    if (localImageMatch && req.method === 'GET') {
+      imageCache.serveRequest(req, res, Number(localImageMatch[1]), localImageMatch[2]);
+      return;
+    }
+
+    // Development object storage: CloudFront serves these immutable public objects in prod.
+    // Proxy them for every POS role so a cache miss can still render while the offline cache fills.
+    if (req.method === 'GET' && /^\/api\/local-product-images\/product-images\/\d+\/\d+\/\d+\/[0-9a-f-]+\/(full|thumb)\.jpg$/i.test(pathname)) {
+      return await proxyToCloud(req, res, req.method, req.url, {}, { rawResponse: true });
+    }
+
+    let body;
+    if (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH') {
+      body = await parseBody(req);
+      // R8-#95: null significa que el body excedió el límite — responder 413.
+      if (body === null) {
+        return jsonResponse(res, 413, { error: 'Cuerpo de la solicitud demasiado grande (máx. 1 MB).' });
+      }
+    } else {
+      body = {};
+    }
+
+    // ── Role-based routing ────────────────────────────
+    // Legal evidence is authoritative in the cloud; every commerce role can read/close its own notice
+    // (y el dueño o un administrador aceptan los términos vigentes).
+    const legalNoticeRoute = require('./legal-publication-routes').isCloudLegalNoticeRoute(pathname, req.method);
+    const legalPublicRoute = req.method === 'GET' && require('./legal-publication-routes').isPublicLegalPath(pathname);
+    if (legalPublicRoute) return await require('./legal-publication-routes').proxyPublicLegal(req, res, apiClient.baseUrl);
+    if (legalNoticeRoute) return await proxyToCloud(req, res, req.method, req.url, body);
+    if (receiptRoute) {
+      const receiptDb = getDb();
+      const scope = { clientId: Number(route.clientId), branchId: Number(route.sucursalId), employeeId: Number(getConfigVal(receiptDb, 'employee_id')), canPrice: isAdminOrOwner() };
+      return await require('./purchase-receipt-routes').handle({ req, res, body, query, subpath, db: receiptDb, scope,
+        apiClient, jsonResponse, proxyToCloud, authEpoch: apiClient.authEpoch });
+    }
+    // Cloud-only routes (dashboard, reports, finance, employees, etc.)
+    // Admin/Owner → proxy to cloud
+    // Cajero/Inventario → 403 blocked
+    // Tutorial progress is online-only user metadata, including for cashiers.
+    // It must never enter the business outbox.
+    if (subpath === '/ui-preferences' && ['GET', 'PATCH'].includes(req.method)) {
+      const db = getDb(); const clientId = Number(route.clientId);
+      if (clientId !== Number(getConfigVal(db, 'client_id'))) return jsonResponse(res, 403, { error: 'Negocio no autorizado.' });
+      if (req.method === 'PATCH' && !getUserRoles().some(role => ['ROLE_PROPIETARIO', 'PROPIETARIO'].includes(role)))
+        return jsonResponse(res, 403, { error: 'Solo el propietario puede cambiar las preferencias.' });
+      if (req.method === 'PATCH' && blockIfSessionRevoked(db, res)) return;
+      const preferences = require('./business-ui-preferences');
+      try {
+        const result = await preferences.syncPreferences(db, apiClient, clientId, req.method === 'PATCH' ? body : undefined);
+        return jsonResponse(res, 200, result);
+      } catch (err) {
+        if (req.method === 'PATCH' || [401,403,409].includes(err.status)) return jsonResponse(res, err.status || 503, { error: err.message });
+        return jsonResponse(res, 200, preferences.getPreferences(db, clientId));
+      }
+    }
+    if (subpath === '/product-form-preferences' && ['GET', 'PATCH'].includes(req.method)) {
+      const db = getDb();
+      if (Number(route.clientId) !== Number(getConfigVal(db, 'client_id')) || Number(route.sucursalId) !== Number(getConfigVal(db, 'sucursal_id')))
+        return jsonResponse(res, 403, { error: 'La preferencia debe corresponder a la sucursal activa.' });
+      if (req.method === 'PATCH' && !canManageInventory()) return jsonResponse(res, 403, { error: 'No tenés permisos para modificar las preferencias.' });
+      const preferences = require('./product-form-preferences');
+      if (req.method === 'PATCH') {
+        if (!body || Object.keys(body).some(key => !['wholesaleEnabled', 'photoEnabled', 'skuEnabled'].includes(key) || typeof body[key] !== 'boolean'))
+          return jsonResponse(res, 400, { error: 'Preferencias inválidas.' });
+        preferences.patchPreferences(db, route.clientId, route.sucursalId, body);
+      }
+      try { if (apiClient.token && !require('./offline-session').isOfflineSession(apiClient.token))
+        await preferences.syncPreferences(db, apiClient, Number(route.clientId), Number(route.sucursalId));
+      } catch { /* Durable pending preferences are retried by sync. */ }
+      return jsonResponse(res, 200, preferences.getPreferences(db, route.clientId, route.sucursalId));
+    }
+    if (/^\/items\/\d+\/wholesale-legacy$/.test(subpath) && req.method === 'GET') {
+      if (Number(route.clientId) !== Number(getConfigVal(getDb(), 'client_id')) || Number(route.sucursalId) !== Number(getConfigVal(getDb(), 'sucursal_id')))
+        return jsonResponse(res, 403, { error: 'Producto de otra sucursal.' });
+      return await proxyToCloud(req, res, req.method, req.url, body);
+    }
+    if (subpath === '/onboarding'  && (req.method === 'GET' || req.method === 'PUT')) {
+      if (Number(route.clientId) !== Number(getConfigVal(getDb(), 'client_id'))) {
+        return jsonResponse(res, 403, { error: 'El tutorial debe corresponder al comercio activo.' });
+      }
+      return await proxyToCloud(req, res, req.method, req.url, body);
+    }
+
+    // The owner lists every branch from the cloud. Without cloud (offline session or no
+    // connection) the panel would stay blocked on "No pudimos cargar tus sucursales", so the
+    // owner gets this PC's branch from the local handler and can keep using Caja e Inventario.
+    const isBranchList = req.method === 'GET' && subpath === '/sucursales';
+    const isOwnerUser = getUserRoles().some((role) => ['ROLE_PROPIETARIO', 'ROLE_OWNER'].includes(String(role).toUpperCase()));
+    const localCashierBranchList = isBranchList && (!isOwnerUser || await cloudUnavailableForBranchList());
+    if (route.clientId && isCloudOnlyRoute(subpath) && !localCashierBranchList) {
+      if (isAdminOrOwner()) {
+        const fullUrl = req.url; // preserve original URL with query params
+        if (isBranchList) {
+          // Owner online: remember the active branch's name for a later outage.
           const db = getDb();
-          if (Number(route.clientId) !== Number(getConfigVal(db, 'client_id'))
-              || Number(route.sucursalId) !== Number(getConfigVal(db, 'sucursal_id'))) {
-            return jsonResponse(res, 403, { error: 'El comprobante debe corresponder a la sucursal activa.' });
-          }
-          return await proxyToCloud(req, res, req.method, req.url, {}, { rawResponse: fiscalPdf });
-        }
-
-        // Excepción binaria acotada: preservar el multipart y su boundary hacia la nube.
-        const isProductImageRoute = /^\/items\/\d+\/image$/.test(subpath);
-        if (isProductImageRoute && (req.method === 'PUT' || req.method === 'DELETE')) {
-          if (!canManageInventory()) {
-            return jsonResponse(res, 403, { error: 'No tenés permisos para modificar imágenes de productos.' });
-          }
-          if (req.method === 'DELETE') {
-            return await proxyToCloud(req, res, req.method, req.url, {});
-          }
-          if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('multipart/form-data;')) {
-            return jsonResponse(res, 415, { error: 'La imagen debe enviarse como multipart/form-data.' });
-          }
-          const rawImageBody = await parseRawBody(req, IMAGE_UPLOAD_BODY_MAX_BYTES);
-          if (rawImageBody === null) {
-            return jsonResponse(res, 413, { error: 'La imagen optimizada supera el límite permitido de 2 MB.' });
-          }
-          return await proxyToCloud(req, res, req.method, req.url, rawImageBody, { rawBody: true });
-        }
-
-        // Import de productos (Excel/CSV): el archivo viaja como multipart y la plantilla vuelve como
-        // .xlsx binario. Por el camino JSON genérico la nube recibía 'application/json' → 500.
-        const productImportMatch = subpath.match(/^\/product-import\/(preview|validate|execute|template)$/);
-        if (productImportMatch) {
-          if (!canManageInventory()) {
-            return jsonResponse(res, 403, { error: 'No tenés permisos para importar productos.' });
-          }
-          const step = productImportMatch[1];
-          if (step === 'template' && req.method === 'GET') {
-            return await proxyToCloud(req, res, req.method, req.url, {}, { rawResponse: true });
-          }
-          if (step !== 'template' && req.method === 'POST') {
-            if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('multipart/form-data;')) {
-              return jsonResponse(res, 415, { error: 'El archivo debe enviarse como multipart/form-data.' });
+          const activeClient = Number(getConfigVal(db, 'client_id'));
+          const activeBranch = Number(getConfigVal(db, 'sucursal_id'));
+          return await proxyToCloud(req, res, req.method, fullUrl, body, { onSuccessJson: (branches) => {
+            if (Number(route.clientId) === activeClient && Number.isSafeInteger(activeBranch) && activeBranch > 0) {
+              cacheActiveBranchMetadata(db, branches, activeClient, activeBranch);
             }
-            if (blockIfSessionRevoked(getDb(), res)) return;
-            const rawImport = await parseRawBody(req, PRODUCT_IMPORT_BODY_MAX_BYTES);
-            if (rawImport === null) {
-              return jsonResponse(res, 413, { error: 'El archivo supera el tamaño máximo permitido (20MB).' });
-            }
-            return await proxyToCloud(req, res, req.method, req.url, rawImport,
-              { rawBody: true, timeoutMs: step === 'execute' ? 180000 : 60000 });
-          }
-        }
-
-        // ── Local product images (cached offline) ──────────
-        const localImageMatch = subpath.match(/^\/api\/local-product-images\/(\d+)\/(image|thumbnail)$/);
-        if (localImageMatch && req.method === 'GET') {
-          imageCache.serveRequest(req, res, Number(localImageMatch[1]), localImageMatch[2]);
-          return;
-        }
-
-        // Development object storage: CloudFront serves these immutable public objects in prod.
-        // Proxy them for every POS role so a cache miss can still render while the offline cache fills.
-        if (req.method === 'GET' && /^\/api\/local-product-images\/product-images\/\d+\/\d+\/\d+\/[0-9a-f-]+\/(full|thumb)\.jpg$/i.test(pathname)) {
-          return await proxyToCloud(req, res, req.method, req.url, {}, { rawResponse: true });
-        }
-
-        let body;
-        if (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH') {
-          body = await parseBody(req);
-          // R8-#95: null significa que el body excedió el límite — responder 413.
-          if (body === null) {
-            return jsonResponse(res, 413, { error: 'Cuerpo de la solicitud demasiado grande (máx. 1 MB).' });
-          }
-        } else {
-          body = {};
-        }
-
-        // ── Role-based routing ────────────────────────────
-        // Legal evidence is authoritative in the cloud; every commerce role can read/close its own notice
-        // (y el dueño o un administrador aceptan los términos vigentes).
-        const legalNoticeRoute = require('./legal-publication-routes').isCloudLegalNoticeRoute(pathname, req.method);
-        const legalPublicRoute = req.method === 'GET' && require('./legal-publication-routes').isPublicLegalPath(pathname);
-        if (legalPublicRoute) return await require('./legal-publication-routes').proxyPublicLegal(req, res, apiClient.baseUrl);
-        if (legalNoticeRoute) return await proxyToCloud(req, res, req.method, req.url, body);
-        if (receiptRoute) {
-          const receiptDb = getDb();
-          const scope = { clientId: Number(route.clientId), branchId: Number(route.sucursalId), employeeId: Number(getConfigVal(receiptDb, 'employee_id')), canPrice: isAdminOrOwner() };
-          return await require('./purchase-receipt-routes').handle({ req, res, body, query, subpath, db: receiptDb, scope,
-            apiClient, jsonResponse, proxyToCloud, authEpoch: apiClient.authEpoch });
-        }
-        // Cloud-only routes (dashboard, reports, finance, employees, etc.)
-        // Admin/Owner → proxy to cloud
-        // Cajero/Inventario → 403 blocked
-        // Tutorial progress is online-only user metadata, including for cashiers.
-        // It must never enter the business outbox.
-        if (subpath === '/ui-preferences' && ['GET', 'PATCH'].includes(req.method)) {
-          const db = getDb(); const clientId = Number(route.clientId);
-          if (clientId !== Number(getConfigVal(db, 'client_id'))) return jsonResponse(res, 403, { error: 'Negocio no autorizado.' });
-          if (req.method === 'PATCH' && !getUserRoles().some(role => ['ROLE_PROPIETARIO', 'PROPIETARIO'].includes(role)))
-            return jsonResponse(res, 403, { error: 'Solo el propietario puede cambiar las preferencias.' });
-          if (req.method === 'PATCH' && blockIfSessionRevoked(db, res)) return;
-          const preferences = require('./business-ui-preferences');
-          try {
-            const result = await preferences.syncPreferences(db, apiClient, clientId, req.method === 'PATCH' ? body : undefined);
-            return jsonResponse(res, 200, result);
-          } catch (err) {
-            if (req.method === 'PATCH' || [401,403,409].includes(err.status)) return jsonResponse(res, err.status || 503, { error: err.message });
-            return jsonResponse(res, 200, preferences.getPreferences(db, clientId));
-          }
-        }
-        if (subpath === '/product-form-preferences' && ['GET', 'PATCH'].includes(req.method)) {
-          const db = getDb();
-          if (Number(route.clientId) !== Number(getConfigVal(db, 'client_id')) || Number(route.sucursalId) !== Number(getConfigVal(db, 'sucursal_id')))
-            return jsonResponse(res, 403, { error: 'La preferencia debe corresponder a la sucursal activa.' });
-          if (req.method === 'PATCH' && !canManageInventory()) return jsonResponse(res, 403, { error: 'No tenés permisos para modificar las preferencias.' });
-          const preferences = require('./product-form-preferences');
-          if (req.method === 'PATCH') {
-            if (!body || Object.keys(body).some(key => !['wholesaleEnabled', 'photoEnabled', 'skuEnabled'].includes(key) || typeof body[key] !== 'boolean'))
-              return jsonResponse(res, 400, { error: 'Preferencias inválidas.' });
-            preferences.patchPreferences(db, route.clientId, route.sucursalId, body);
-          }
-          try { if (apiClient.token && !require('./offline-session').isOfflineSession(apiClient.token))
-            await preferences.syncPreferences(db, apiClient, Number(route.clientId), Number(route.sucursalId));
-          } catch { /* Durable pending preferences are retried by sync. */ }
-          return jsonResponse(res, 200, preferences.getPreferences(db, route.clientId, route.sucursalId));
-        }
-        if (/^\/items\/\d+\/wholesale-legacy$/.test(subpath) && req.method === 'GET') {
-          if (Number(route.clientId) !== Number(getConfigVal(getDb(), 'client_id')) || Number(route.sucursalId) !== Number(getConfigVal(getDb(), 'sucursal_id')))
-            return jsonResponse(res, 403, { error: 'Producto de otra sucursal.' });
-          return await proxyToCloud(req, res, req.method, req.url, body);
-        }
-        if (subpath === '/onboarding'  && (req.method === 'GET' || req.method === 'PUT')) {
-          if (Number(route.clientId) !== Number(getConfigVal(getDb(), 'client_id'))) {
-            return jsonResponse(res, 403, { error: 'El tutorial debe corresponder al comercio activo.' });
-          }
-          return await proxyToCloud(req, res, req.method, req.url, body);
-        }
-
-        // The owner lists every branch from the cloud. Without cloud (offline session or no
-        // connection) the panel would stay blocked on "No pudimos cargar tus sucursales", so the
-        // owner gets this PC's branch from the local handler and can keep using Caja e Inventario.
-        const isBranchList = req.method === 'GET' && subpath === '/sucursales';
-        const isOwnerUser = getUserRoles().some((role) => ['ROLE_PROPIETARIO', 'ROLE_OWNER'].includes(String(role).toUpperCase()));
-        const localCashierBranchList = isBranchList && (!isOwnerUser || await cloudUnavailableForBranchList());
-        if (route.clientId && isCloudOnlyRoute(subpath) && !localCashierBranchList) {
-          if (isAdminOrOwner()) {
-            const fullUrl = req.url; // preserve original URL with query params
-            if (isBranchList) {
-              // Owner online: remember the active branch's name for a later outage.
-              const db = getDb();
-              const activeClient = Number(getConfigVal(db, 'client_id'));
-              const activeBranch = Number(getConfigVal(db, 'sucursal_id'));
-              return await proxyToCloud(req, res, req.method, fullUrl, body, { onSuccessJson: (branches) => {
-                if (Number(route.clientId) === activeClient && Number.isSafeInteger(activeBranch) && activeBranch > 0) {
-                  cacheActiveBranchMetadata(db, branches, activeClient, activeBranch);
-                }
-              } });
-            }
-            return await proxyToCloud(req, res, req.method, fullUrl, body);
-          }
-          return jsonResponse(res, 403, {
-            error: 'Esta función no está disponible para tu rol en modo local.',
-          });
-        }
-
-        if (subpath === '/inventory/wholesale-prices' && req.method === 'GET') {
-          if (Number(route.clientId) !== Number(getConfigVal(getDb(), 'client_id'))) {
-            return jsonResponse(res, 403, { error: 'El inventario debe corresponder al comercio activo.' });
-          }
-          if (!apiClient.token || !await apiClient.isOnline()) {
-            const offers = getDb().all(`SELECT * FROM products WHERE client_id=? AND active=1
-              AND wholesale_enabled=1 AND weighable=0 AND wholesale_price>0 AND wholesale_price<price AND wholesale_minimum_quantity>=2`, [Number(route.clientId)])
-              .map(p => ({sucursalId:p.sucursal_id, productId:p.id, promotionId:null, unitPrice:p.wholesale_price, minimumQuantity:p.wholesale_minimum_quantity,productName:p.name,productCode:p.code}));
-            return jsonResponse(res, 200, offers);
-          }
-          return await proxyToCloud(req, res, req.method, req.url, body);
-        }
-
-        // ── Multi-branch inventory search (always cloud, any role) ──
-        if (subpath === '/inventory/all-branches' || subpath === '/products/all-branches'
-            || subpath === '/inventory/page') {
-          const fullUrl = req.url;
-          return await proxyToCloud(req, res, req.method, fullUrl, body);
-        }
-
-        // Internal identifiers are assigned only by the cloud, never put in the offline outbox.
-        const internalCodeRoute = require('./sync-bundle-v2').internalCodeRoute(subpath, req.method, body);
-        if (internalCodeRoute === 'reject')
-          return jsonResponse(res, 400, { error: 'El código interno solo se genera al crear o editar desde Inventario.' });
-        if (internalCodeRoute === 'forward') {
-          const db = getDb();
-          if (!canManageInventory()) return jsonResponse(res, 403, { error: 'No tenés permisos para generar códigos internos.' });
-          if (Number(route.clientId) !== Number(getConfigVal(db, 'client_id')) || Number(route.sucursalId) !== Number(getConfigVal(db, 'sucursal_id')))
-            return jsonResponse(res, 403, { error: 'Elegí la sucursal activa para generar el código.' });
-          return await proxyToCloud(req, res, req.method, req.url, body, { onSuccessJson: product => {
-            require('./sync-bundle-v2').cacheInternalCodeProduct(db, product, Number(route.clientId), Number(route.sucursalId));
-            loginEvents.emit('local-mutation', { method: req.method, path: subpath });
           } });
         }
-
-        // ── Product creation: block cajero ──
-        if (subpath === '/items' && req.method === 'POST') {
-          if (!canManageInventory()) {
-            return jsonResponse(res, 403, {
-              error: 'No tienes permisos para crear productos.',
-            });
-          }
-        }
-
-        const match = routeRequest(req.method, pathname, route);
-
-        if (match) {
-          await match.handler(req, res, body, route, query, match.params);
-          if (isMutation && !subpath.startsWith('/auth/')) {
-            loginEvents.emit('local-mutation', { method: req.method, path: subpath });
-          }
-        } else if (isAdminOrOwner()) {
-          // R4-#34: el fallback proxea rutas no manejadas a la nube con el token del dueño (confused
-          // deputy). Acotamos con un denylist: el POS NUNCA debe alcanzar el super-admin/admin global de
-          // plataforma ni el panel de OTRO cliente. Las rutas legítimas del propio cliente siguen pasando.
-          const lp = pathname.toLowerCase();
-          const ownClientId = getConfigVal(getDb(), 'client_id');
-          const denied = lp.startsWith('/api/super-admin') || lp.startsWith('/api/superpanel') || lp.startsWith('/api/admin/')
-            || (route.clientId != null && ownClientId != null && String(route.clientId) !== String(ownClientId));
-          if (denied) {
-            console.warn(`[LOCAL-API] Proxy bloqueado (R4-#34): ${req.method} ${pathname}`);
-            return jsonResponse(res, 403, { error: 'Ruta no permitida desde el POS.' });
-          }
-          // Admin/Owner fallback: proxy unhandled routes to cloud
-          const fullUrl = req.url;
-          return await proxyToCloud(req, res, req.method, fullUrl, body);
-        } else {
-          console.log(`[LOCAL-API] Unhandled: ${req.method} ${pathname}`);
-          jsonResponse(res, 404, {
-            error: `Endpoint no disponible en modo offline: ${req.method} ${pathname}`,
-          });
-        }
-      } catch (err) {
-        console.error('[LOCAL-API] Error:', err);
-        jsonResponse(res, 500, { error: err.message });
+        return await proxyToCloud(req, res, req.method, fullUrl, body);
       }
-    });
+      return jsonResponse(res, 403, {
+        error: 'Esta función no está disponible para tu rol en modo local.',
+      });
+    }
+
+    if (subpath === '/inventory/wholesale-prices' && req.method === 'GET') {
+      if (Number(route.clientId) !== Number(getConfigVal(getDb(), 'client_id'))) {
+        return jsonResponse(res, 403, { error: 'El inventario debe corresponder al comercio activo.' });
+      }
+      if (!apiClient.token || !await apiClient.isOnline()) {
+        const offers = getDb().all(`SELECT * FROM products WHERE client_id=? AND active=1
+          AND wholesale_enabled=1 AND weighable=0 AND wholesale_price>0 AND wholesale_price<price AND wholesale_minimum_quantity>=2`, [Number(route.clientId)])
+          .map(p => ({sucursalId:p.sucursal_id, productId:p.id, promotionId:null, unitPrice:p.wholesale_price, minimumQuantity:p.wholesale_minimum_quantity,productName:p.name,productCode:p.code}));
+        return jsonResponse(res, 200, offers);
+      }
+      return await proxyToCloud(req, res, req.method, req.url, body);
+    }
+
+    // ── Multi-branch inventory search (always cloud, any role) ──
+    if (subpath === '/inventory/all-branches' || subpath === '/products/all-branches'
+        || subpath === '/inventory/page') {
+      const fullUrl = req.url;
+      return await proxyToCloud(req, res, req.method, fullUrl, body);
+    }
+
+    // Internal identifiers are assigned only by the cloud, never put in the offline outbox.
+    const internalCodeRoute = require('./sync-bundle-v2').internalCodeRoute(subpath, req.method, body);
+    if (internalCodeRoute === 'reject')
+      return jsonResponse(res, 400, { error: 'El código interno solo se genera al crear o editar desde Inventario.' });
+    if (internalCodeRoute === 'forward') {
+      const db = getDb();
+      if (!canManageInventory()) return jsonResponse(res, 403, { error: 'No tenés permisos para generar códigos internos.' });
+      if (Number(route.clientId) !== Number(getConfigVal(db, 'client_id')) || Number(route.sucursalId) !== Number(getConfigVal(db, 'sucursal_id')))
+        return jsonResponse(res, 403, { error: 'Elegí la sucursal activa para generar el código.' });
+      return await proxyToCloud(req, res, req.method, req.url, body, { onSuccessJson: product => {
+        require('./sync-bundle-v2').cacheInternalCodeProduct(db, product, Number(route.clientId), Number(route.sucursalId));
+        loginEvents.emit('local-mutation', { method: req.method, path: subpath });
+      } });
+    }
+
+    // ── Product creation: block cajero ──
+    if (subpath === '/items' && req.method === 'POST') {
+      if (!canManageInventory()) {
+        return jsonResponse(res, 403, {
+          error: 'No tienes permisos para crear productos.',
+        });
+      }
+    }
+
+    const match = routeRequest(req.method, pathname, route);
+
+    if (match) {
+      await match.handler(req, res, body, route, query, match.params);
+      if (isMutation && !subpath.startsWith('/auth/')) {
+        loginEvents.emit('local-mutation', { method: req.method, path: subpath });
+      }
+    } else if (isAdminOrOwner()) {
+      // R4-#34: el fallback proxea rutas no manejadas a la nube con el token del dueño (confused
+      // deputy). Acotamos con un denylist: el POS NUNCA debe alcanzar el super-admin/admin global de
+      // plataforma ni el panel de OTRO cliente. Las rutas legítimas del propio cliente siguen pasando.
+      const lp = pathname.toLowerCase();
+      const ownClientId = getConfigVal(getDb(), 'client_id');
+      const denied = lp.startsWith('/api/super-admin') || lp.startsWith('/api/superpanel') || lp.startsWith('/api/admin/')
+        || (route.clientId != null && ownClientId != null && String(route.clientId) !== String(ownClientId));
+      if (denied) {
+        console.warn(`[LOCAL-API] Proxy bloqueado (R4-#34): ${req.method} ${pathname}`);
+        return jsonResponse(res, 403, { error: 'Ruta no permitida desde el POS.' });
+      }
+      // Admin/Owner fallback: proxy unhandled routes to cloud
+      const fullUrl = req.url;
+      return await proxyToCloud(req, res, req.method, fullUrl, body);
+    } else {
+      console.log(`[LOCAL-API] Unhandled: ${req.method} ${pathname}`);
+      jsonResponse(res, 404, {
+        error: `Endpoint no disponible en modo offline: ${req.method} ${pathname}`,
+      });
+    }
+  } catch (err) {
+    console.error('[LOCAL-API] Error:', err);
+    jsonResponse(res, 500, { error: err.message });
+  }
+}
+
+function startLocalServer() {
+  return new Promise((resolve, reject) => {
+    server = http.createServer(handleHttpRequest);
 
     // Listen on a random available port
     server.listen(0, '127.0.0.1', () => {
@@ -3441,6 +3468,6 @@ function getServerPort() {
   return serverPort;
 }
 
-module.exports = { startLocalServer, stopLocalServer, getServerPort, loginEvents,
+module.exports = { startLocalServer, stopLocalServer, getServerPort, loginEvents, dispatchApiRequest,
   setTiendanubeSaleSync: (handler) => { tiendanubeSaleSync = handler; },
 };
