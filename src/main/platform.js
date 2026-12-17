@@ -37,6 +37,12 @@ const electronPlatform = {
     return path.join(__dirname, '..', '..', 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm');
   },
 
+  /**
+   * Cloud 409 "active session on another device" at login: 'force' closes the other
+   * session without asking (desktop, CLAUDE.md §7.4); 'ask' returns it to the web login.
+   */
+  sessionConflictPolicy: 'force',
+
   /** Headers that identify this client to the cloud. */
   clientHeaders() {
     return {

@@ -743,7 +743,7 @@ const handlers = {};
 
 // ─── AUTH ────────────────────────────────────────────────
 
-handlers['POST /api/auth/login'] = async (req, res, body) => {
+handlers['POST /api/auth/login'] = async (req, res, body, route, query) => {
   const { email, password, username } = body;
   const loginEmail = email || username;
 
@@ -758,11 +758,14 @@ handlers['POST /api/auth/login'] = async (req, res, body) => {
   // 4. User NOT in SQLite + offline → error (must connect at least once)
   try {
     const result = await authService.login(loginEmail, password, {
+      forceLogout: query?.forceLogout === 'true',
       legalNotice: { employeeTermsVersion: body.employeeTermsVersion, employeeTermsHash: body.employeeTermsHash },
       onStatus: (status) => loginEvents.emit('login-status', status),
     });
 
     if (!result.success) {
+      // Mobile policy: hand the cloud's active-session conflict to the web login dialog.
+      if (result.sessionConflict) return jsonResponse(res, 409, { ...result.conflict, hasActiveSession: true, error: result.error });
       const errBody = { error: result.error };
       if (result.emailPending)        errBody.emailPending = true;
       if (result.deviceVerification) errBody.requiresDeviceVerification = true;

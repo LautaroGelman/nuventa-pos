@@ -9,6 +9,7 @@ const { getDb } = require('./database');
 const { apiClient } = require('./api-client');
 const { encryptToken, decryptToken } = require('./token-crypto');
 const imageCache = require('./image-cache');
+const { getPlatform } = require('./platform');
 
 const OFFLINE_MAX_DAYS = 7;
 
@@ -96,7 +97,7 @@ class AuthService {
    *
    * @returns {{ success, user, token, needsSync, error, isOffline }}
    */
-  async login(email, password, { onStatus, legalNotice } = {}) {
+  async login(email, password, { onStatus, legalNotice, forceLogout = false } = {}) {
     const db = getDb();
     const notify = onStatus || (() => {});
     this._pendingDeviceLogin = null;
@@ -109,14 +110,14 @@ class AuthService {
       // No reachability probe here: with nothing to fall back to, the login request
       // itself is the connectivity test (a slow probe used to block first logins).
       notify({ step: 'first-login', message: 'Primer inicio de sesión. Conectando al servidor...' });
-      return await this._firstRemoteLogin(email, password, notify, legalNotice);
+      return await this._firstRemoteLogin(email, password, notify, legalNotice, forceLogout);
     }
 
     // ── User exists locally ──
     const isOnline = await this._checkOnline();
     if (isOnline) {
       notify({ step: 'remote-login', message: 'Verificando credenciales en la nube...' });
-      return await this._remoteLoginAndUpdate(email, password, localUser, notify, legalNotice);
+      return await this._remoteLoginAndUpdate(email, password, localUser, notify, legalNotice, forceLogout);
     }
     notify({ step: 'offline-login', message: 'Sin conexión. Verificando credenciales locales...' });
     return this._offlineLogin(email, password, localUser);
@@ -125,17 +126,18 @@ class AuthService {
   /**
    * Remote login + update existing local user data.
    */
-  async _remoteLoginAndUpdate(email, password, localUser, notify, legalNotice) {
+  async _remoteLoginAndUpdate(email, password, localUser, notify, legalNotice, forceLogout = false) {
     try {
-      let result = await apiClient.login(email, password, false, legalNotice);
+      let result = await apiClient.login(email, password, forceLogout, legalNotice);
 
       // Handle 403 responses from backend
       if (result && result._httpStatus === 403) {
         return this._handle403(result, email, password);
       }
 
-      // Handle 409 active session conflict — force logout and retry
+      // Handle 409 active session conflict — force logout and retry (or ask, see _sessionConflict)
       if (result && result._httpStatus === 409) {
+        if (this._shouldAskOnSessionConflict(forceLogout)) return this._sessionConflict(result);
         const forceResult = await this._handleActiveSessionConflict(email, password, localUser, notify, legalNotice);
         if (forceResult.success === false) return forceResult;
         result = forceResult; // Use the successful retry result
@@ -178,17 +180,18 @@ class AuthService {
   /**
    * First-time remote login — user doesn't exist locally yet.
    */
-  async _firstRemoteLogin(email, password, notify, legalNotice) {
+  async _firstRemoteLogin(email, password, notify, legalNotice, forceLogout = false) {
     try {
-      let result = await apiClient.login(email, password, false, legalNotice);
+      let result = await apiClient.login(email, password, forceLogout, legalNotice);
 
       // Handle 403 responses from backend
       if (result && result._httpStatus === 403) {
         return this._handle403(result, email, password);
       }
 
-      // Handle 409 active session conflict — force logout and retry
+      // Handle 409 active session conflict — force logout and retry (or ask, see _sessionConflict)
       if (result && result._httpStatus === 409) {
+        if (this._shouldAskOnSessionConflict(forceLogout)) return this._sessionConflict(result);
         const forceResult = await this._handleActiveSessionConflict(email, password, null, notify, legalNotice);
         if (forceResult.success === false) return forceResult;
         result = forceResult;
@@ -413,6 +416,21 @@ class AuthService {
       success: false,
       error: result.message || result.error || 'Acceso denegado.',
     };
+  }
+
+  /**
+   * The desktop POS closes the other device's session without asking (CLAUDE.md §7.4). The mobile
+   * app asks first: with sessionConflictPolicy 'ask' the cloud 409 goes back to the web login,
+   * which shows its "sesión activa en otro dispositivo" dialog and retries with forceLogout=true.
+   */
+  _shouldAskOnSessionConflict(forceLogout) {
+    return !forceLogout && getPlatform().sessionConflictPolicy === 'ask';
+  }
+
+  _sessionConflict(cloudResult) {
+    const { _httpStatus, activeSessionConflict, ...body } = cloudResult;
+    return { success: false, sessionConflict: true, conflict: body,
+      error: body.message || body.error || 'Tu usuario tiene una sesión abierta en otro dispositivo.' };
   }
 
   /**
