@@ -7,7 +7,7 @@ const initSqlJs = require('sql.js');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
-const { app, safeStorage } = require('electron');
+const { getPlatform } = require('./platform');
 
 let db = null;
 let dbPath = null;
@@ -23,11 +23,12 @@ let _maintenanceLocked = false;
 const DB_ENC_MAGIC = Buffer.from('NVENC1'); // marca al inicio del archivo cuando está cifrado
 
 function getKeyPath() {
-  return path.join(app.getPath('userData'), 'nuventa-pos.dbkey');
+  return path.join(getPlatform().userDataPath(), 'nuventa-pos.dbkey');
 }
 
 // Clave AES-256 (Buffer 32B) persistida cifrada con safeStorage. Null si no hay safeStorage.
 function getOrCreateDbKey() {
+  const safeStorage = getPlatform().secretStorage();
   if (!safeStorage || !safeStorage.isEncryptionAvailable()) return null;
   const keyPath = getKeyPath();
   try {
@@ -67,7 +68,7 @@ function _decryptDb(file) {
 }
 
 function getDbPath() {
-  const userDataPath = app.getPath('userData');
+  const userDataPath = getPlatform().userDataPath();
   return path.join(userDataPath, 'nuventa-pos.db');
 }
 
@@ -75,9 +76,7 @@ async function initDatabase() {
   dbPath = getDbPath();
   console.log('[DB] Opening database at', dbPath);
 
-  const wasmPath = path.join(
-    __dirname, '..', '..', 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm'
-  );
+  const wasmPath = getPlatform().sqlWasmPath();
 
   const SQL = await initSqlJs({ locateFile: () => wasmPath });
 
@@ -1051,7 +1050,7 @@ function backupDatabaseForUpdate(targetVersion) {
   if (!dbPath || !fs.existsSync(dbPath)) return null;
 
   const safeVersion = String(targetVersion || 'unknown').replace(/[^0-9A-Za-z.-]/g, '_');
-  const backupDir = path.join(app.getPath('userData'), 'backups');
+  const backupDir = path.join(getPlatform().userDataPath(), 'backups');
   fs.mkdirSync(backupDir, { recursive: true });
   const backupPath = path.join(backupDir, `pre-update-${safeVersion}-${Date.now()}.db`);
   fs.copyFileSync(dbPath, backupPath);

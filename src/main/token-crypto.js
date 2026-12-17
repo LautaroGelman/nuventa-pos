@@ -5,7 +5,7 @@
 // JWT tokens before storing them in SQLite.
 // Falls back to plain text if safeStorage is unavailable.
 // ============================================================
-const { safeStorage } = require('electron');
+const { getPlatform } = require('./platform');
 
 const ENCRYPTED_PREFIX = 'enc:';
 
@@ -16,6 +16,7 @@ const ENCRYPTED_PREFIX = 'enc:';
 function encryptToken(plainToken) {
   if (!plainToken) return plainToken;
   try {
+    const safeStorage = getPlatform().secretStorage();
     if (safeStorage.isEncryptionAvailable()) {
       const encrypted = safeStorage.encryptString(plainToken);
       return ENCRYPTED_PREFIX + encrypted.toString('base64');
@@ -45,7 +46,7 @@ function decryptToken(storedValue) {
   try {
     const base64 = storedValue.slice(ENCRYPTED_PREFIX.length);
     const buffer = Buffer.from(base64, 'base64');
-    return safeStorage.decryptString(buffer);
+    return getPlatform().secretStorage().decryptString(buffer);
   } catch (err) {
     console.warn('[TOKEN-CRYPTO] Decryption failed:', err.message);
     return null;
