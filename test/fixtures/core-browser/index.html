@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>core OPFS test</title></head>
+<body>
+<script>
+// Page side of the mobile shell, minimal: talks to the core worker with its message protocol.
+window.openCore = (url) => {
+  const worker = new Worker(url);
+  const pending = new Map();
+  const events = [];
+  let seq = 0;
+  worker.onmessage = (e) => {
+    const m = e.data;
+    if (m.type === 'event') return events.push({ name: m.name, payload: m.payload });
+    const key = m.type === 'started' || m.type === 'start-failed' ? 'start' : m.id;
+    const resolve = pending.get(key);
+    pending.delete(key);
+    if (resolve) resolve(m);
+  };
+  const send = (key, message) => new Promise((resolve) => { pending.set(key, resolve); worker.postMessage(message); });
+  return {
+    events,
+    terminate: () => worker.terminate(),
+    start: (options) => send('start', { type: 'start', options }),
+    call: (method, ...args) => { const id = ++seq; return send(id, { type: 'call', id, method, args }); },
+    async request(method, url, body) {
+      const id = ++seq;
+      const m = await send(id, { type: 'request', id, request: {
+        method, url, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : null } });
+      const text = new TextDecoder().decode(m.response.body);
+      return { status: m.response.status, body: text ? JSON.parse(text) : null };
+    },
+    // Seed worker protocol ({ id, action } → { id, ok }).
+    seed: (action, payload) => { const id = ++seq; return send(id, { id, action, ...payload }); },
+  };
+};
+
+window.readOpfsFile = async (name) => {
+  const root = await navigator.storage.getDirectory();
+  const directory = await root.getDirectoryHandle('nuventa-core');
+  const file = await (await directory.getFileHandle(name)).getFile();
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  return { size: bytes.length, head: new TextDecoder().decode(bytes.subarray(0, 6)) };
+};
+</script>
+</body></html>

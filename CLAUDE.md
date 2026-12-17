@@ -19,6 +19,8 @@ backend (Spring Boot en la nube). Acá no hay componentes de React ni endpoints 
 
 - **Runtime:** Electron 44, Node.js (proceso main). Sin TypeScript, sin transpilación, sin
   bundler. Es **JavaScript plano con `require()` (CommonJS)**. Lo que editás es lo que corre.
+  La única excepción es el paquete del núcleo para la app móvil (`npm run build:core-browser`, esbuild),
+  que no entra en el instalador del POS.
 - **Base de datos:** `sql.js` (SQLite compilado a WASM). **No es better-sqlite3.** La DB es un
   buffer en memoria que se serializa a disco; ver §5.
 - **Tests:** Node test runner (`npm test`) y regresiones SQLite/HTTP en Electron main
@@ -53,6 +55,8 @@ npm start            # correr en PROD (nuventa.com.ar)
 npm run start:dev    # correr en DEV (localhost:3000 / :8080) — abre DevTools
 npm test            # suite Node test runner
 npm run test:regressions # escenarios Electron main/SQLite/HTTP controlados
+npm run build:core-browser # paquete del núcleo para la app móvil (dist/core-browser/)
+npm run test:core-browser  # ese paquete como Web Worker con OPFS en el Chromium de Electron
 npm run build:web    # compila el frontend hermano y lo copia a resources/web/
 npm run build        # instalador NSIS para Windows
 ```
@@ -127,7 +131,8 @@ algunas son intencionales y otras son deuda técnica que conviene documentar ant
    `/login` como señal de logout ([index.js:440](src/main/index.js#L440)).
 4. **`forceLogout` automático en 409.** Si el backend responde 409 (sesión activa en otro
    dispositivo), auth reintenta con `forceLogout=true` sin preguntar
-   ([auth-service.js:280](src/main/auth-service.js#L280)).
+   ([auth-service.js:280](src/main/auth-service.js#L280)). Solo en el escritorio: la app móvil usa
+   `sessionConflictPolicy: 'ask'` y deja que el login web pregunte (ver [architecture.md §10](docs/architecture.md)).
 5. **Migraciones idempotentes, no versionadas.** No hay tabla de versiones de schema. Todo es
    `CREATE TABLE IF NOT EXISTS` + algún `ALTER TABLE` envuelto en try/catch
    ([database.js:60](src/main/database.js#L60)). Para agregar una columna, seguí ese patrón
@@ -141,6 +146,8 @@ algunas son intencionales y otras son deuda técnica que conviene documentar ant
   DTO con forma específica (camelCase) y el `sync-service` espera un payload específico para la
   nube. Cambiá ambos extremos o ninguno.
 - **No agregues dependencias** sin necesidad real; el proyecto se enorgullece de tener una sola.
+  Las de desarrollo `esbuild`, `@noble/*`, `buffer`, `events`, `fflate` y `path-browserify` solo arman el
+  paquete del celular.
 - **Si encontrás cruft o docs desactualizados, actualizá `docs/` en el mismo PR.** Esta carpeta
   es contrato vivo: si tu cambio invalida algo acá, corregilo.
 

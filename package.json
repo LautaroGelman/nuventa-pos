@@ -19,7 +19,9 @@
     "build:release": "npm run build:web && npm run provenance && electron-builder --win nsis --x64 --publish never",
     "build:store": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-store.ps1",
     "build:portable": "npm run build:web && electron-builder --win portable",
-    "test:regressions": "node test/run-electron-regressions.js"
+    "test:regressions": "node test/run-electron-regressions.js",
+    "test:core-browser": "node test/run-electron-core-browser.js",
+    "build:core-browser": "node scripts/build-core-browser.js"
   },
   "author": "Nuventa",
   "license": "UNLICENSED",
@@ -30,8 +32,15 @@
   },
   "devDependencies": {
     "@microsoft/winappcli": "0.6.2",
+    "@noble/ciphers": "2.5.0",
+    "@noble/hashes": "2.5.0",
+    "buffer": "6.0.3",
     "electron": "44.1.1",
-    "electron-builder": "26.15.3"
+    "electron-builder": "26.15.3",
+    "esbuild": "0.28.2",
+    "events": "3.3.0",
+    "fflate": "0.8.4",
+    "path-browserify": "1.0.1"
   },
   "overrides": {
     "js-yaml": "4.3.2"
@@ -61,6 +70,7 @@
     ],
     "files": [
       "src/**/*",
+      "!src/core-browser/**/*",
       "pos-contract.json",
       "build-provenance.json",
       "assets/**/*",

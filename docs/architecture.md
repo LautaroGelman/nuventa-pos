@@ -214,6 +214,38 @@ Reglas para no romper el celular:
 - El hash de contraseñas y PIN (PBKDF2, 200.000 iteraciones) es **asíncrono**
   (`hashPassword`/`verifyPassword` devuelven promesas); en el celular corre sobre WebCrypto. Los logins
   sin conexión se atienden de a uno para que el bloqueo de 5 intentos (P2-04) no se pueda saltear en paralelo.
+- Lo que el núcleo pide de Node tiene que existir en [src/core-browser/shims/](../src/core-browser/shims/)
+  (`crypto`, `fs`, `zlib`, `http`, `electron`). Un `require` nuevo de Node rompe el armado del paquete
+  (`npm run build:core-browser` falla con el módulo y quién lo pide), no el celular.
+- `Buffer` en el celular es el paquete `buffer` con `base64url` agregado; otras codificaciones raras de Node no están.
+
+### El paquete para el celular
+
+`npm run build:core-browser` arma con esbuild `dist/core-browser/`:
+
+| Archivo | Qué es |
+|---|---|
+| `core-worker.js` | El Web Worker que carga la app ([src/core-browser/worker.js](../src/core-browser/worker.js)). |
+| `core-runtime.cjs` | El mismo núcleo como módulo, para probarlo en Node. |
+| `sql-wasm.wasm` | SQLite. Se usa el build universal de sql.js (el mismo del escritorio): el `sql-wasm-browser.js` de la 1.14.0 guarda los textos como NULL. |
+| `manifest.json` | Versión del POS, commit de git (y si había cambios sin commitear) y SHA-256 de cada archivo. |
+
+Diferencias del celular, todas en [core-runtime.js](../src/core-browser/core-runtime.js):
+- **Almacenamiento:** OPFS con `createSyncAccessHandle` (solo existe en workers). `database.js` no cambia:
+  el `fs` simulado guarda la base, `.tmp`, `.bak` y `.dbkey` en OPFS. Como OPFS no tiene `rename`
+  atómico, se copia y se vacía el origen; si la app muere en el medio, el próximo arranque recupera del `.bak`.
+  Un archivo vacío cuenta como inexistente.
+- **Claves:** la app le pasa una clave maestra de 32 bytes guardada en el Keystore/Keychain; con ella se cifran
+  (AES-GCM) la clave de la base y el token, como hace `safeStorage` en el escritorio.
+- **409 de sesión en otro equipo:** `sessionConflictPolicy: 'ask'`. El login local devuelve el 409 de la nube con
+  `hasActiveSession` y el login web pregunta y reintenta con `?forceLogout=true`. El escritorio sigue en `'force'`.
+- **Headers:** `X-Nuventa-App-Version/Platform/Contract` en vez de los del POS.
+- **Fotos:** sin caché local (un módulo vacío reemplaza `image-cache.js`); se ven las URLs de la nube.
+- **Sincronización:** la app avisa `pause` (guarda y frena timers) y `resume` al pasar a segundo plano y volver.
+
+Pruebas: `test/core-browser.test.js` (el paquete en Node, almacenamiento en memoria) y
+`npm run test:core-browser` (el worker real en el Chromium de Electron, con OPFS, matándolo sin cerrar y
+volviendo a abrir).
 
 ## Ver también
 
