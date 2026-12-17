@@ -160,14 +160,14 @@ app.whenReady().then(async()=>{
   const localUser={email:'fixture@demo.nuventa.local',pw_salt:'fixture',pw_hash:crypto.createHash('sha256').update('fixturepassword').digest('hex'),
     last_online_at:new Date().toISOString(),client_id:1,sucursal_id:1,employee_id:6,employee_name:'Fixture',client_name:'Fixture',roles:'["ROLE_CAJERO"]'};
   db.run("DELETE FROM app_config WHERE key IN ('auth_token','roles','employee_id')");
-  const offlineLogin=authService._offlineLogin(localUser.email,'password',localUser);
+  const offlineLogin=await authService._offlineLogin(localUser.email,'password',localUser);
   assert.equal(offlineLogin.success,true);assert.equal(offlineLogin.isOffline,true);
   assert.equal(require(path.join(root,'src/main/offline-session')).isOfflineSession(offlineLogin.token),true);
   assert.equal(apiClient._headers().Authorization,undefined);
   assert.ok(db.get("SELECT value FROM app_config WHERE key='auth_token'")?.value);
   assert.equal((await request('/sales',sale())).status,201);
   const oldUser={...localUser,employee_id:8,last_online_at:new Date(Date.now()-8*86400000).toISOString()};
-  assert.equal(authService._offlineLogin(oldUser.email,'password',oldUser).success,false);
+  assert.equal((await authService._offlineLogin(oldUser.email,'password',oldUser)).success,false);
   record('offline_login_without_remote_token',{passed:true});
 
   reset();const realLogin=apiClient.login;let loginCalls=0;

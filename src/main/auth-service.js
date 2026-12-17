@@ -24,8 +24,18 @@ const PBKDF2_ITERATIONS = 200000;
 const PBKDF2_KEYLEN = 32;
 const PBKDF2_DIGEST = 'sha256';
 
-function hashPassword(password, salt) {
-  const derived = crypto.pbkdf2Sync(password, salt, PBKDF2_ITERATIONS, PBKDF2_KEYLEN, PBKDF2_DIGEST).toString('hex');
+// Async PBKDF2: 200k iterations must not block the Electron main process nor the mobile
+// Web Worker (where the crypto shim runs it on WebCrypto, the only fast option there).
+function pbkdf2Hex(password, salt, iterations) {
+  return new Promise((resolve, reject) => {
+    crypto.pbkdf2(password, salt, iterations, PBKDF2_KEYLEN, PBKDF2_DIGEST, (err, key) => {
+      if (err) reject(err); else resolve(key.toString('hex'));
+    });
+  });
+}
+
+async function hashPassword(password, salt) {
+  const derived = await pbkdf2Hex(password, salt, PBKDF2_ITERATIONS);
   return `pbkdf2$${PBKDF2_ITERATIONS}$${derived}`;
 }
 
@@ -39,12 +49,12 @@ function timingSafeEqualHex(a, b) {
  * `pbkdf2$`) y el legacy (SHA-256 hex). Los hashes legacy se re-hashean a PBKDF2 en el próximo login
  * online (que llama hashPassword). Comparación en tiempo constante.
  */
-function verifyPassword(password, salt, storedHash) {
+async function verifyPassword(password, salt, storedHash) {
   if (!storedHash) return false;
   if (storedHash.startsWith('pbkdf2$')) {
     const parts = storedHash.split('$');
     const iterations = parseInt(parts[1], 10) || PBKDF2_ITERATIONS;
-    const derived = crypto.pbkdf2Sync(password, salt, iterations, PBKDF2_KEYLEN, PBKDF2_DIGEST).toString('hex');
+    const derived = await pbkdf2Hex(password, salt, iterations);
     return timingSafeEqualHex(derived, parts[2]);
   }
   // Legacy SHA-256 (1 iteración): se acepta para no expulsar usuarios offline; se migra al re-login online.
@@ -71,6 +81,9 @@ class AuthService {
     // The backend verifies the password before issuing a device challenge. Keep it only in
     // memory while that challenge is open so a successful verification can enable offline login.
     this._pendingDeviceLogin = null;
+    // Offline logins run one at a time: password verification is async now, and parallel
+    // attempts must not all pass the lockout check (P2-04) before any failure is counted.
+    this._offlineLoginChain = Promise.resolve();
   }
 
   /**
@@ -136,7 +149,7 @@ class AuthService {
 
       // Update local user with fresh data
       const jwt = parseJwt(result.token);
-      this._saveUserLocally(email, password, result, jwt);
+      await this._saveUserLocally(email, password, result, jwt);
       this._configureApiClient(result, jwt);
       try { await require('./business-ui-preferences').syncPreferences(getDb(), apiClient, Number(apiClient.clientId)); }
       catch (error) { console.warn('[AUTH] Business preferences refresh unavailable:', error.message); }
@@ -188,7 +201,7 @@ class AuthService {
       notify({ step: 'saving', message: 'Guardando credenciales...' });
 
       const jwt = parseJwt(result.token);
-      this._saveUserLocally(email, password, result, jwt);
+      await this._saveUserLocally(email, password, result, jwt);
       this._configureApiClient(result, jwt);
       try { await require('./business-ui-preferences').syncPreferences(getDb(), apiClient, Number(apiClient.clientId)); }
       catch (error) { console.warn('[AUTH] Business preferences refresh unavailable:', error.message); }
@@ -231,6 +244,12 @@ class AuthService {
    * Offline login — verify credentials against local DB.
    */
   _offlineLogin(email, password, localUser, verifyCredential = null) {
+    const run = this._offlineLoginChain.then(() => this._offlineLoginNow(email, password, localUser, verifyCredential));
+    this._offlineLoginChain = run.catch(() => {});
+    return run;
+  }
+
+  async _offlineLoginNow(email, password, localUser, verifyCredential) {
     if (!localUser) {
       return {
         success: false,
@@ -278,8 +297,8 @@ class AuthService {
 
     // Verify password (A03: soporta PBKDF2 nuevo y SHA-256 legacy, en tiempo constante)
     const credentialOk = verifyCredential
-      ? verifyCredential()
-      : verifyPassword(password, localUser.pw_salt, localUser.pw_hash);
+      ? await verifyCredential()
+      : await verifyPassword(password, localUser.pw_salt, localUser.pw_hash);
     if (!credentialOk) {
       failState.count = (failState.count || 0) + 1;
       if (failState.count >= 5) { failState.lockedUntil = Date.now() + 60000; failState.count = 0; }
@@ -447,7 +466,7 @@ class AuthService {
 
       notify({ step: 'saving', message: 'Dispositivo verificado. Guardando credenciales...' });
       const jwt = parseJwt(result.token);
-      this._saveUserLocally(email, pending.password, result, jwt);
+      await this._saveUserLocally(email, pending.password, result, jwt);
       this._configureApiClient(result, jwt);
       try { await require('./business-ui-preferences').syncPreferences(getDb(), apiClient, Number(apiClient.clientId)); }
       catch (error) { console.warn('[AUTH] Business preferences refresh unavailable:', error.message); }
@@ -520,10 +539,10 @@ class AuthService {
   /**
    * Save or update user in local SQLite.
    */
-  _saveUserLocally(email, password, loginResult, jwt) {
-    const db = getDb();
+  async _saveUserLocally(email, password, loginResult, jwt) {
     const salt = generateSalt();
-    const pwHash = hashPassword(password, salt);
+    const pwHash = await hashPassword(password, salt);
+    const db = getDb();
     const roles = Array.isArray(loginResult.roles) ? loginResult.roles
       : typeof loginResult.roles === 'string' ? [loginResult.roles] : [];
     const now = new Date().toISOString();

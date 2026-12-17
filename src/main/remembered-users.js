@@ -150,10 +150,11 @@ async function forget(credentialId, localOnly) {
   if (secret) await cloud('POST', '/api/auth/remembered-logins/forget', { credentialId, secret }).catch(() => undefined);
 }
 
-function storeLocalPin(credentialId, pin) {
+async function storeLocalPin(credentialId, pin) {
   const salt = generateSalt();
+  const pinHash = await hashPassword(pin, salt);
   getDb().run('UPDATE remembered_users SET pin_hash = ?, pin_salt = ?, last_used_at = ? WHERE credential_id = ?',
-    [hashPassword(pin, salt), salt, new Date().toISOString(), credentialId]);
+    [pinHash, salt, new Date().toISOString(), credentialId]);
   getDb().save();
 }
 
@@ -184,7 +185,7 @@ async function quickLogin({ credentialId, pin, legalNotice, forceLogout, onStatu
 
   const { status, data } = response;
   if (status === 200 && data?.token) {
-    if (pin) storeLocalPin(credentialId, pin);
+    if (pin) await storeLocalPin(credentialId, pin);
     else getDb().run('UPDATE remembered_users SET last_used_at = ? WHERE credential_id = ?', [new Date().toISOString(), credentialId]);
     const session = await authService.completeQuickLogin(row.email, data, onStatus);
     return { status: 200, data, session };
@@ -193,7 +194,7 @@ async function quickLogin({ credentialId, pin, legalNotice, forceLogout, onStatu
   return { status, data };
 }
 
-function offlineQuickLogin(row, pin) {
+async function offlineQuickLogin(row, pin) {
   const needsPin = !!row.has_pin || !!row.pin_required || ADMIN_ROLES.has(String(row.role).toUpperCase());
   if (needsPin && !row.pin_hash) {
     return { status: 503, data: { offline: true, message: 'Sin conexión. La primera vez que usás tu PIN en este equipo necesitás estar conectado.' } };
@@ -201,7 +202,7 @@ function offlineQuickLogin(row, pin) {
   if (needsPin && !pin) {
     return { status: 401, data: { code: 'PIN_REQUIRED', message: 'Ingresá tu PIN.' } };
   }
-  const result = authService.offlineQuickLogin(row.email, () => !needsPin || verifyPassword(pin, row.pin_salt, row.pin_hash));
+  const result = await authService.offlineQuickLogin(row.email, async () => !needsPin || await verifyPassword(pin, row.pin_salt, row.pin_hash));
   if (!result.success) {
     if (result.invalidCredential) return { status: 401, data: { code: 'PIN_INVALID', message: 'PIN incorrecto.' } };
     return { status: result.subscriptionBlocked ? 403 : 503, data: { offline: true, message: result.error } };

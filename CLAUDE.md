@@ -40,6 +40,8 @@ Todo el código editable está en `src/`. Tamaños aproximados entre paréntesis
 | Llamadas HTTP salientes a la nube | [src/main/api-client.js](src/main/api-client.js) (7 KB) | Cliente de la API cloud. |
 | URLs por entorno, tamaño de ventana | [src/main/config-store.js](src/main/config-store.js) (2.5 KB) | Config + detección dev/prod. |
 | Cifrado del JWT en reposo | [src/main/token-crypto.js](src/main/token-crypto.js) (1.6 KB) | safeStorage del SO. |
+| Captura de token, sesión guardada, sucursal activa, chequeo online, creación del sync | [src/main/session-controller.js](src/main/session-controller.js) | Lógica de sesión compartida con la app móvil (sin Electron). |
+| Carpeta de datos, cifrado del SO, wasm, headers de cliente | [src/main/platform.js](src/main/platform.js) | Única puerta a Electron del núcleo; la app móvil la reemplaza. Ver [architecture.md §10](docs/architecture.md). |
 | Inyección de token, puente seguro main↔renderer | [src/preload/index.js](src/preload/index.js) (3 KB) | contextBridge. |
 | Pantalla de login offline (solo si la web no carga) | [src/renderer/](src/renderer/) | Fallback HTML/CSS/JS. |
 

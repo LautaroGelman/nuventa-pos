@@ -196,6 +196,25 @@ nube, para cualquier rol — requiere conexión. El inventario de la sucursal ac
 - **401 de la nube enmascarado como 503** para no forzar logout indebido (ver
   [local-api.md](local-api.md)).
 
+## 10. Núcleo compartido con la app móvil
+
+El modo sin conexión es el mismo código para el POS de escritorio y para la app Android/iOS
+(`nuventa-mobile`). En el celular corre dentro de un Web Worker de la WebView, sin servidor HTTP.
+Para eso el núcleo tiene tres bordes:
+
+| Borde | Archivo | Escritorio | Celular |
+|---|---|---|---|
+| Pedidos `/api/*` | `dispatchApiRequest(req, res)` en [local-server.js](../src/main/local-server.js) | Lo llama el servidor HTTP local (`handleHttpRequest`), que se queda con URL, origen, CORS y archivos estáticos. | Lo llama el worker con `req`/`res` simulados. |
+| Sistema | [platform.js](../src/main/platform.js) | Electron: `userData`, `safeStorage`, wasm de `node_modules`, headers del POS. | `configurePlatform()` con el almacenamiento seguro de la app y sus headers. |
+| Sesión y sincronización | [session-controller.js](../src/main/session-controller.js) | `index.js` le pasa el token capturado, la URL de la nube y reenvía sus eventos a la ventana. | El worker hace lo mismo con el puente de la app. |
+
+Reglas para no romper el celular:
+- Nada del núcleo (`local-server`, `database`, `auth-service`, `sync-*`, `session-controller`,
+  `remembered-users`, `purchase-receipt*`) usa `require('electron')` directo: va por `platform.js`.
+- El hash de contraseñas y PIN (PBKDF2, 200.000 iteraciones) es **asíncrono**
+  (`hashPassword`/`verifyPassword` devuelven promesas); en el celular corre sobre WebCrypto. Los logins
+  sin conexión se atienden de a uno para que el bloqueo de 5 intentos (P2-04) no se pueda saltear en paralelo.
+
 ## Ver también
 
 - [database.md](database.md) — el schema que respalda todo lo anterior.

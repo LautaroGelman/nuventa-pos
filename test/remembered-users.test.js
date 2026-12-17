@@ -24,7 +24,7 @@ stub('auth-service.js', {
   verifyPassword: (pin, salt, stored) => hash(pin, salt) === stored,
   generateSalt: () => 'salt',
   authService: {
-    offlineQuickLogin(email, verify) { offlineCalls.push(email); return verify() ? { success: true, user: { token: 'offline', employeeId: 7 } } : { success: false, invalidCredential: true }; },
+    async offlineQuickLogin(email, verify) { offlineCalls.push(email); return (await verify()) ? { success: true, user: { token: 'offline', employeeId: 7 } } : { success: false, invalidCredential: true }; },
     async completeQuickLogin(email, data) { quickCompleted.push(email); return { success: true, user: { ...data } }; },
   },
 });
