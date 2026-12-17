@@ -112,7 +112,6 @@ async function run() {
 
   // 3. A new worker on the same OPFS: the sale, the stock and the session survived the kill.
   const restarted = await page(`
-    await new Promise((r) => setTimeout(r, 300)); // let the killed worker release its handles
     window.coreB = openCore('/core-worker.js');
     const started = await coreB.start({ ...window.options, masterKey: window.options.masterKey.slice(0) });
     const items = await coreB.request('GET', '${BRANCH}/items?search=alfajor');
@@ -131,7 +130,9 @@ async function run() {
 
   // 4. What is on disk: encrypted, no temp file left, a backup kept.
   const disk = await page(`
-    await new Promise((r) => setTimeout(r, 300));
+    for (let i = 0; i < 40; i++) { // the killed worker's handles may need a moment to be released
+      try { await readOpfsFile('nuventa-pos.db'); break; } catch { await new Promise((r) => setTimeout(r, 50)); }
+    }
     return { db: await readOpfsFile('nuventa-pos.db'), tmp: await readOpfsFile('nuventa-pos.db.tmp'),
       bak: await readOpfsFile('nuventa-pos.db.bak'), key: await readOpfsFile('nuventa-pos.dbkey') };`);
   assert.equal(disk.db.head, 'NVENC1');

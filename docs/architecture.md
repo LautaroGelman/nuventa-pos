@@ -233,8 +233,14 @@ Reglas para no romper el celular:
 Diferencias del celular, todas en [core-runtime.js](../src/core-browser/core-runtime.js):
 - **Almacenamiento:** OPFS con `createSyncAccessHandle` (solo existe en workers). `database.js` no cambia:
   el `fs` simulado guarda la base, `.tmp`, `.bak` y `.dbkey` en OPFS. Como OPFS no tiene `rename`
-  atómico, se copia y se vacía el origen; si la app muere en el medio, el próximo arranque recupera del `.bak`.
-  Un archivo vacío cuenta como inexistente.
+  atómico, se copia y se vacía el origen. Cada escritura **sobrescribe y después recorta** (nunca vacía
+  primero): si la app muere en el medio, la base queda ilegible pero no vacía, y el próximo arranque recupera
+  del `.bak`. Un archivo vacío cuenta como inexistente.
+  Lo que `database.js` aparta como `.unreadable-*` (base que no se pudo descifrar) en el celular queda solo en memoria.
+- **Arranque:** sin clave maestra de 32 bytes el núcleo no arranca (no corre sin cifrar). Si el worker anterior
+  todavía tiene los archivos tomados (recarga de la página), reintenta hasta 4 s.
+- **Logout:** `setToken(null)` borra el token de la base (en el escritorio muere al cerrar la app; en el celular se
+  conserva entre arranques, así que un logout tiene que borrarlo).
 - **Claves:** la app le pasa una clave maestra de 32 bytes guardada en el Keystore/Keychain; con ella se cifran
   (AES-GCM) la clave de la base y el token, como hace `safeStorage` en el escritorio.
 - **409 de sesión en otro equipo:** `sessionConflictPolicy: 'ask'`. El login local devuelve el 409 de la nube con

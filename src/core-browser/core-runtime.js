@@ -96,6 +96,11 @@ function createResponse() {
  */
 async function startCore(options) {
   if (started) throw new Error('[CORE] The offline core is already running in this worker.');
+  // Without the app's key the DB key and the token cannot be sealed: database.js would run memory-only
+  // and lose every sale on restart. Refuse to start instead.
+  if (!options.masterKey || options.masterKey.length !== 32) {
+    throw new Error('[CORE] masterKey must be 32 bytes from the app secure storage.');
+  }
   started = true;
   const emit = typeof options.onEvent === 'function' ? options.onEvent : () => {};
 
@@ -170,7 +175,11 @@ async function startCore(options) {
       return { status: res.statusCode, headers: res.headers, body: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) };
     },
 
-    /** The web front stored (token) or removed (null) its session token. */
+    /**
+     * The web front stored (token) or removed (null) its session token. Logout wipes the token from
+     * the DB too (desktop only stops the session, its token dies when the app closes; on the phone it
+     * is kept across restarts, so a logged-out session must not come back on the next start).
+     */
     async setToken(token) {
       if (token) {
         revocationInProgress = false;

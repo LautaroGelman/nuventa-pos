@@ -185,4 +185,35 @@ test('con sesión abierta en otro equipo pregunta en vez de cerrarla, y reintent
   assert.ok(cloudHits.some((h) => h.url === '/api/auth/login?forceLogout=true'), 'al confirmar, reintenta con forceLogout');
   assert.equal(login.headers['x-nuventa-app-platform'], 'android');
   assert.equal(login.headers['x-nuventa-pos-version'], undefined);
+
+  // The common case on a phone: the user already logged in here before (users row exists).
+  cloudHits.length = 0;
+  const known = await call('POST', '/api/auth/login', { email: 'cajera@kiosco.test', password: 'clave-correcta' });
+  assert.equal(known.status, 409, JSON.stringify(known.body));
+  assert.equal(known.body.hasActiveSession, true);
+  assert.ok(cloudHits.some((h) => h.url === '/api/auth/login?forceLogout=false'));
+  assert.ok(!cloudHits.some((h) => h.url.includes('forceLogout=true')));
+  core.internals.apiClient.setBaseUrl('http://127.0.0.1:9');
+});
+
+test('si la app muere a mitad de un guardado, arranca desde el .bak sin perder el catálogo', async () => {
+  await core.close();
+  const good = Buffer.from(storage.read('nuventa-pos.db'));
+  const bundle = loadBundle();
+  storage = bundle.createMemoryBackend({
+    'nuventa-pos.db': good.subarray(0, Math.floor(good.length / 2)), // write cut short
+    'nuventa-pos.db.bak': storage.read('nuventa-pos.db.bak'),
+    'nuventa-pos.dbkey': storage.read('nuventa-pos.dbkey'),
+  });
+  core = await start(bundle);
+  const db = core.internals.db();
+  assert.equal(db.get('SELECT name FROM products WHERE id = 701')?.name, 'Alfajor triple');
+  assert.equal(db.get('SELECT COUNT(*) n FROM sales').n, 1);
+  // The recovered DB was saved back whole: the next start reads the main file again.
+  assert.equal(Buffer.from(storage.read('nuventa-pos.db')).subarray(0, 6).toString(), 'NVENC1');
+});
+
+test('sin la clave de la app no arranca (no corre sin cifrar)', async () => {
+  const bundle = loadBundle();
+  await assert.rejects(bundle.startCore({ storage: bundle.createMemoryBackend(), masterKey: null, sqlWasmUrl: wasmUrl }), /masterKey/);
 });

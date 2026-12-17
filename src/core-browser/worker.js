@@ -22,13 +22,37 @@ const fsShim = require('fs');
 const PERSISTED_FILES = ['nuventa-pos.db', 'nuventa-pos.db.tmp', 'nuventa-pos.db.bak', 'nuventa-pos.dbkey'];
 const OPFS_DIRECTORY = 'nuventa-core';
 
+// A sync access handle is exclusive: right after a reload the previous worker may still hold them
+// for a moment. Retry for a few seconds instead of failing the start.
+const HANDLE_RETRY_MS = 4000;
+
+async function openHandles(directory) {
+  const handles = new Map();
+  try {
+    for (const name of PERSISTED_FILES) {
+      const file = await directory.getFileHandle(name, { create: true });
+      handles.set(name, await file.createSyncAccessHandle());
+    }
+    return handles;
+  } catch (err) {
+    for (const handle of handles.values()) { try { handle.close(); } catch (_) { /* already closed */ } }
+    throw err;
+  }
+}
+
 async function createOpfsBackend() {
   const root = await navigator.storage.getDirectory();
   const directory = await root.getDirectoryHandle(OPFS_DIRECTORY, { create: true });
-  const handles = new Map();
-  for (const name of PERSISTED_FILES) {
-    const file = await directory.getFileHandle(name, { create: true });
-    handles.set(name, await file.createSyncAccessHandle());
+  const deadline = Date.now() + HANDLE_RETRY_MS;
+  let handles;
+  for (let delay = 50; ; delay = Math.min(delay * 2, 500)) {
+    try {
+      handles = await openHandles(directory);
+      break;
+    } catch (err) {
+      if (err?.name !== 'NoModificationAllowedError' || Date.now() >= deadline) throw err;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
   }
   // Anything else database.js writes (an unreadable DB set aside, update backups) stays in memory.
   const memory = fsShim.createMemoryBackend();
@@ -45,14 +69,17 @@ async function createOpfsBackend() {
   return {
     has: (name) => (handles.has(name) ? handles.get(name).getSize() > 0 : memory.has(name)),
     read: (name) => (handles.has(name) ? read(handles.get(name)) : memory.read(name)),
+    // Overwrite, then cut to length: a write cut short by the app being killed leaves the file
+    // non-empty and undecryptable, so database.js recovers from .bak. Truncating first would leave
+    // it empty = "absent", and the core would start a new database and later overwrite .bak.
     write(name, bytes) {
       const handle = handles.get(name);
       if (!handle) {
         console.warn(`[CORE] ${name} is kept in memory only (not a persisted core file)`);
         return memory.write(name, bytes);
       }
-      handle.truncate(0);
       if (bytes.length) handle.write(bytes, { at: 0 });
+      handle.truncate(bytes.length);
       handle.flush();
     },
     remove(name) {
@@ -95,11 +122,13 @@ self.onmessage = async (event) => {
   const message = event.data || {};
   if (message.type === 'start') {
     if (!starting) starting = start(message.options || {});
+    const attempt = starting;
     try {
-      await starting;
+      await attempt;
       post({ type: 'started' });
     } catch (err) {
       console.error('[CORE] Start failed:', err);
+      if (starting === attempt && !core) starting = null; // the page may send 'start' again
       post({ type: 'start-failed', error: errorMessage(err) });
     }
     return;
