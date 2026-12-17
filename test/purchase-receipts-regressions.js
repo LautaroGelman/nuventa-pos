@@ -60,7 +60,7 @@ app.whenReady().then(async () => {
     assert.equal(db.get('SELECT COUNT(*) n FROM cash_sessions').n, 1);
     assert.equal(db.get('SELECT MAX(version) n FROM schema_migrations').n, 18);
     db.run('DELETE FROM products WHERE id=899');
-    console.log('[PURCHASES] Migración SQLite 14 → 17 con catálogo y caja existentes: OK');
+    console.log('[PURCHASES] Migración SQLite 14 → 18 con catálogo y caja existentes: OK');
     const line = newLine('Bebida nueva'); const input = request(line);
     receipts.saveDraft(db, scope, input.uuid, input);
     database.closeDatabase(); await database.initDatabase(); db = database.getDb();
